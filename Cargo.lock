@@ -78,8 +78,16 @@ name = "auto-get"
 version = "0.1.0"
 dependencies = [
  "a2r-std",
+ "futures",
+ "getrandom 0.2.17",
  "percent-encoding",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
+ "tokio",
  "url",
 ]
 

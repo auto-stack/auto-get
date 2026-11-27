@@ -1,0 +1,314 @@
+use crate::service::{DownloadService, ServiceError, SubmitParams};
+use crate::store::TaskState;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+pub const INTERFACE_VERSION: &str = "downloads.fpack/1";
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Envelope {
+    interface_version: String,
+    cred: String,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    cursor: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+pub async fn serve(listener: TcpListener, service: Arc<DownloadService>) -> std::io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let svc = Arc::clone(&service);
+        tokio::spawn(async move {
+            let _ = handle_connection(stream, svc).await;
+        });
+    }
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    service: Arc<DownloadService>,
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            write_json(&mut stream, 400, json!({"error":"invalid_request"})).await?;
+            return Ok(());
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let path = parts
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    drop(header_str);
+    if content_length > MAX_BODY_BYTES {
+        write_json(&mut stream, 413, json!({"error":"payload_too_large"})).await?;
+        return Ok(());
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = &buf[header_end..buf.len().min(header_end + content_length)];
+
+    if method == "GET" && path == "/api/health" {
+        write_json(
+            &mut stream,
+            200,
+            json!({"status": "ok", "interface": INTERFACE_VERSION}),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if method != "POST" {
+        write_json(&mut stream, 404, json!({"error": "not_found"})).await?;
+        return Ok(());
+    }
+
+    let env: Envelope = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json(
+                &mut stream,
+                400,
+                json!({"error": "invalid_request", "message": e.to_string()}),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if env.interface_version != INTERFACE_VERSION {
+        write_json(
+            &mut stream,
+            400,
+            json!({"error": "unsupported_version", "expected": INTERFACE_VERSION}),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let (status, payload) = dispatch(&path, env, &service).await;
+    write_json(&mut stream, status, payload).await
+}
+
+async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> (u16, Value) {
+    let op = match path {
+        "/api/submit" => "submit",
+        "/api/get" => "get",
+        "/api/list" => "list",
+        "/api/pause" => "pause",
+        "/api/resume" => "resume",
+        "/api/cancel" => "cancel",
+        "/api/retry" => "retry",
+        "/api/receipt" => "receipt",
+        _ => return (404, json!({"error": "not_found"})),
+    };
+
+    let caller = match service.authorize(&env.cred, op) {
+        Ok(c) => c,
+        Err(e) => return map_error(e),
+    };
+
+    match op {
+        "submit" => {
+            let (Some(request_id), Some(url), Some(target)) = (env.request_id, env.url, env.target)
+            else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "request_id, url, and target are required"}),
+                );
+            };
+            match service.submit(
+                &caller,
+                SubmitParams {
+                    request_id,
+                    url,
+                    destination: PathBuf::from(target),
+                },
+            ) {
+                Ok((task, created)) => (200, json!({"ok": true, "created": created, "task": task})),
+                Err(e) => map_error(e),
+            }
+        }
+        "get" => {
+            let Some(task_id) = env.task_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id is required"}),
+                );
+            };
+            match service.get(&caller, &task_id) {
+                Ok(task) => (200, json!({"ok": true, "task": task})),
+                Err(e) => map_error(e),
+            }
+        }
+        "list" => {
+            let state_filter = match env.state.as_deref() {
+                None => None,
+                Some(s) => match TaskState::parse(s) {
+                    Some(st) => Some(st),
+                    None => {
+                        return (
+                            400,
+                            json!({"error": "invalid_request", "message": "invalid state filter"}),
+                        );
+                    }
+                },
+            };
+            let after_seq = env.cursor.unwrap_or(0);
+            let limit = env.limit.unwrap_or(50);
+            match service.list(&caller, state_filter, after_seq, limit) {
+                Ok((tasks, next_cursor)) => (
+                    200,
+                    json!({"ok": true, "tasks": tasks, "next_cursor": next_cursor}),
+                ),
+                Err(e) => map_error(e),
+            }
+        }
+        "pause" => {
+            let Some(task_id) = env.task_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id is required"}),
+                );
+            };
+            match service.pause(&caller, &task_id).await {
+                Ok(task) => (200, json!({"ok": true, "task": task})),
+                Err(e) => map_error(e),
+            }
+        }
+        "resume" => {
+            let Some(task_id) = env.task_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id is required"}),
+                );
+            };
+            match service.resume(&caller, &task_id) {
+                Ok(task) => (200, json!({"ok": true, "task": task})),
+                Err(e) => map_error(e),
+            }
+        }
+        "cancel" => {
+            let Some(task_id) = env.task_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id is required"}),
+                );
+            };
+            match service.cancel(&caller, &task_id).await {
+                Ok(task) => (200, json!({"ok": true, "task": task})),
+                Err(e) => map_error(e),
+            }
+        }
+        "retry" => {
+            let Some(task_id) = env.task_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id is required"}),
+                );
+            };
+            match service.retry(&caller, &task_id) {
+                Ok(task) => (200, json!({"ok": true, "task": task})),
+                Err(e) => map_error(e),
+            }
+        }
+        "receipt" => {
+            let Some(task_id) = env.task_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id is required"}),
+                );
+            };
+            match service.receipt(&caller, &task_id) {
+                Ok(receipt) => (200, json!({"ok": true, "receipt": receipt})),
+                Err(e) => map_error(e),
+            }
+        }
+        _ => (404, json!({"error": "not_found"})),
+    }
+}
+
+fn map_error(error: ServiceError) -> (u16, Value) {
+    match error {
+        ServiceError::InvalidRequest(msg) => {
+            (400, json!({"error": "invalid_request", "message": msg}))
+        }
+        ServiceError::PermissionDenied(msg) => {
+            (403, json!({"error": "permission_denied", "message": msg}))
+        }
+        ServiceError::NotFound => (404, json!({"error": "not_found"})),
+        ServiceError::Conflict(msg) => (409, json!({"error": "conflict", "message": msg})),
+        ServiceError::Internal(msg) => (500, json!({"error": "internal", "message": msg})),
+    }
+}
+
+async fn write_json(stream: &mut TcpStream, status: u16, value: Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
+}

@@ -1,3 +1,9 @@
+pub mod engine;
+pub mod http_api;
+pub mod policy;
+pub mod service;
+pub mod store;
+
 use a2r_std::http::{transfer_download, transfer_wait_typed, TransferOutcome};
 use percent_encoding::percent_decode_str;
 use std::{fmt, fs, io, path::Path};
@@ -7,6 +13,13 @@ use url::Url;
 pub struct Source(Url);
 
 impl Source {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn origin_key(&self) -> String {
+        self.0.origin().ascii_serialization()
+    }
     pub fn parse(input: &str) -> Result<Self, &'static str> {
         let mut url = Url::parse(input).map_err(|_| "expected an HTTP(S) URL")?;
         if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
