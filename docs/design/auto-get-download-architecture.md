@@ -30,6 +30,14 @@ Rust 通过 `transfer_download` 与 `transfer_wait_typed` 复用 AutoLang 文件
 
 ## 独立应用与 FeaturePack
 
+桌面「下载」用浅色底和 indigo 主色。全局下载中心的左侧图标栏切换来源 App，内容区顶部工具栏筛选任务状态，右栏展示选中任务详情。[下载中心 v2 界面稿](assets/auto-get-download-center-v2.png) · [v1 界面稿](assets/auto-get-download-center-v1.png)
+
+- 图标栏固定「全部应用」和 AutoGet。默认进入「全部下载」。AutoScape 等其他 App 有任务记录后出现，任务完成后只要历史仍在就保留入口。应用图标提供悬停名称、无障碍名称和键盘焦点，选中 App 的名称显示在内容区标题中。
+- 状态工具栏提供「全部」「下载中」「已暂停」「已完成」「失败」。切换 App 时保留状态筛选，组合无结果时显示对应的空状态，例如「AutoScape 没有下载中的任务」。
+- 全部应用视图在文件名下显示来源 App 的小图标和名称。详情分开显示「来源应用」和「下载站点」。任务记录保存由服务根据可信调用身份确定的 `source_app_id`，用于展示和筛选。窗口内手动新建的任务归入 AutoGet，任务授权继续使用 `owner_principal`。
+
+下载概览采用单列多行卡片，可作为 `FpDownloadList` 的紧凑视图。每张卡片展示文件名、当前状态和一个适用操作，进行中和暂停任务另显示下载量与进度。[下载概览界面稿](assets/auto-get-download-overview-v1.png)
+
 - 独立界面显示进度、速度、来源、状态筛选和具名错误。桌面管理主体默认查看用户全局任务。队列复用 `FpDownloadList`，组件接收快照与能力标记，通过宿主办理任务动作。UI 和后端走经验证的 Auto/AutoUI 前门，验收覆盖 AutoOS 适用的双轨。
 - AutoOS 登记 daemon，`GET /api/health` 校验 `downloads.fpack/1`。运行时把服务地址和受管凭据注入消费者后端子进程。服务根据 principal、操作和 owner/app scope 授权，拒绝跨 App 查看或控制任务，以及选取未授权的本机路径。
 - Explorer 可以先提交 URL，选择受管目录并定位已完成文件。Reader 下载出版物资源并显式导入，书目仍由 Reader 管理。Reader 的 `pac.at` 已声明 `daemon: "015-notes"`。AutoUI `882df947` 的 `crates/auto-ui-runtime/src/ui/session.rs` 只读取一个 `Option<String>`，因此 Reader 接入前由 AutoUI 先验收多 daemon、各自凭据和健康版本门，以及 Notes 单依赖兼容。
