@@ -1,0 +1,17 @@
+[package]
+name = "auto-get"
+version = "0.1.0"
+edition = "2021"
+description = "AutoOS HTTP file downloader"
+
+[lib]
+name = "download_core"
+
+[dependencies]
+a2r-std = { path = "../auto-lang/crates/a2r-std" }
+percent-encoding = "2"
+tempfile = "3"
+url = "2"
+
+[workspace]
+resolver = "2"

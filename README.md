@@ -1,0 +1,28 @@
+# AutoGet
+
+AutoGet（`auto-get`）是 [AutoOS](../auto-os/README.md) 的下载产品。首版提供单文件 HTTP(S) CLI 和可复用的 `download_core` 库。系统服务、桌面「下载」和 FeaturePack 见[产品路线](docs/roadmap.md)。
+
+```powershell
+.\target\debug\auto-get.exe https://www.rfc-editor.org/rfc/rfc1149.txt
+.\target\debug\auto-get.exe https://www.rfc-editor.org/rfc/rfc1149.txt -O .\download.txt
+```
+
+默认使用输入 URL 的最后一个路径段，目录 URL 保存为 `index.html`。用 `-O` 指定已有父目录中的目标文件。仅完整 HTTP 200 响应会发布，既有文件保留。默认传输上限为 1 GiB，总时限 10 分钟，空闲时限 60 秒。
+
+退出码 0 表示成功，1 表示下载或文件错误，2 表示参数错误。
+
+## 构建与验证
+
+在本仓根目录运行。Cargo 从真实兄弟检出 `../auto-lang` 读取 `a2r-std`，首版验证基线为 AutoLang `8a61741ae`。
+
+```powershell
+cargo build --locked
+python tests/test_cli.py target/debug/auto-get.exe
+```
+
+## 文档
+
+- [产品架构](docs/design/auto-get-download-architecture.md)
+- [产品路线](docs/roadmap.md)
+- [PLAN-001 · HTTP CLI 首版](docs/plans/001-http-cli.md)
+- [AutoOS 原计划迁移记录](../auto-os/docs/plans/archive/081-auto-get.md)
