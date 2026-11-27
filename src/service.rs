@@ -1,6 +1,9 @@
 use crate::engine::{run_resumable_download, EngineOutcome, ResumeInput, TransferControl};
 use crate::policy::{validate_target_in_scopes, AuthorizedCaller, PolicyError, PolicyLoader};
-use crate::store::{NewTaskInput, ReceiptRecord, StoreError, TaskRecord, TaskState, TaskStore};
+use crate::store::{
+    NewTaskInput, ReceiptRecord, SourceAppSummary, StoreError, TaskQueryFilter, TaskRecord,
+    TaskState, TaskStore,
+};
 use crate::Source;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -85,6 +88,14 @@ impl DownloadService {
 
     pub fn authorize(&self, cred: &str, op: &str) -> Result<AuthorizedCaller, ServiceError> {
         Ok(self.policy.authorize(cred, op)?)
+    }
+
+    pub fn authorize_any(
+        &self,
+        cred: &str,
+        ops: &[&str],
+    ) -> Result<AuthorizedCaller, ServiceError> {
+        Ok(self.policy.authorize_any(cred, ops)?)
     }
 
     pub fn schedule_pending(self: &Arc<Self>) {
@@ -313,21 +324,40 @@ impl DownloadService {
         Ok((latest, created))
     }
 
-    pub fn get(
+    fn ensure_task_access(
+        caller: &AuthorizedCaller,
+        task: &TaskRecord,
+        op: &str,
+    ) -> Result<(), ServiceError> {
+        if task.owner_principal == caller.principal || caller.can_global(op) {
+            Ok(())
+        } else {
+            Err(ServiceError::PermissionDenied(
+                "task belongs to another principal",
+            ))
+        }
+    }
+
+    pub fn get_for_op(
         &self,
         caller: &AuthorizedCaller,
         task_id: &str,
+        op: &str,
     ) -> Result<TaskRecord, ServiceError> {
         let store = self.store.lock().expect("store lock");
         let task = store
             .get_task_internal(task_id)?
             .ok_or(ServiceError::NotFound)?;
-        if task.owner_principal != caller.principal {
-            return Err(ServiceError::PermissionDenied(
-                "task belongs to another principal",
-            ));
-        }
+        Self::ensure_task_access(caller, &task, op)?;
         Ok(task)
+    }
+
+    pub fn get(
+        &self,
+        caller: &AuthorizedCaller,
+        task_id: &str,
+    ) -> Result<TaskRecord, ServiceError> {
+        self.get_for_op(caller, task_id, "get")
     }
 
     pub fn list(
@@ -341,12 +371,58 @@ impl DownloadService {
         Ok(store.list_tasks(&caller.principal, state_filter, after_seq, limit)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_filtered(
+        &self,
+        caller: &AuthorizedCaller,
+        global: bool,
+        states: Option<Vec<TaskState>>,
+        source_app_id: Option<String>,
+        query: Option<String>,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<(Vec<TaskRecord>, Option<i64>), ServiceError> {
+        if global && !caller.can_global("list") {
+            return Err(ServiceError::PermissionDenied("global list not permitted"));
+        }
+        let filter = TaskQueryFilter {
+            owner_principal: if global {
+                None
+            } else {
+                Some(caller.principal.clone())
+            },
+            states,
+            source_app_id,
+            query,
+        };
+        let store = self.store.lock().expect("store lock");
+        Ok(store.list_tasks_filtered(&filter, after_seq, limit)?)
+    }
+
+    pub fn list_sources(
+        &self,
+        caller: &AuthorizedCaller,
+        global: bool,
+    ) -> Result<Vec<SourceAppSummary>, ServiceError> {
+        if global && !(caller.can_global("list") || caller.can_global("sources")) {
+            return Err(ServiceError::PermissionDenied(
+                "global sources not permitted",
+            ));
+        }
+        let store = self.store.lock().expect("store lock");
+        Ok(store.list_source_apps(if global {
+            None
+        } else {
+            Some(caller.principal.as_str())
+        })?)
+    }
+
     pub async fn pause(
         self: &Arc<Self>,
         caller: &AuthorizedCaller,
         task_id: &str,
     ) -> Result<TaskRecord, ServiceError> {
-        let task = self.get(caller, task_id)?;
+        let task = self.get_for_op(caller, task_id, "pause")?;
         match task.state {
             TaskState::Paused => return Ok(task),
             TaskState::Queued => {
@@ -376,7 +452,7 @@ impl DownloadService {
                     control.request_pause();
                     notified.await;
                 }
-                return self.get(caller, task_id);
+                return self.get_for_op(caller, task_id, "pause");
             }
             _ => Err(ServiceError::Conflict(format!(
                 "cannot pause task in state {}",
@@ -390,7 +466,7 @@ impl DownloadService {
         caller: &AuthorizedCaller,
         task_id: &str,
     ) -> Result<TaskRecord, ServiceError> {
-        let task = self.get(caller, task_id)?;
+        let task = self.get_for_op(caller, task_id, "resume")?;
         if task.state != TaskState::Paused {
             return Err(ServiceError::Conflict(format!(
                 "cannot resume task in state {}",
@@ -426,7 +502,7 @@ impl DownloadService {
         caller: &AuthorizedCaller,
         task_id: &str,
     ) -> Result<TaskRecord, ServiceError> {
-        let task = self.get(caller, task_id)?;
+        let task = self.get_for_op(caller, task_id, "cancel")?;
         if task.state == TaskState::Completed || task.state == TaskState::Canceled {
             return Ok(task);
         }
@@ -461,7 +537,7 @@ impl DownloadService {
                     control.request_cancel();
                     notified.await;
                 }
-                self.get(caller, task_id)
+                self.get_for_op(caller, task_id, "cancel")
             }
             TaskState::Failed => Err(ServiceError::Conflict(
                 "cannot cancel failed task".to_owned(),
@@ -475,7 +551,7 @@ impl DownloadService {
         caller: &AuthorizedCaller,
         task_id: &str,
     ) -> Result<TaskRecord, ServiceError> {
-        let task = self.get(caller, task_id)?;
+        let task = self.get_for_op(caller, task_id, "retry")?;
         if !matches!(task.state, TaskState::Failed | TaskState::Canceled) {
             return Err(ServiceError::Conflict(format!(
                 "cannot retry task in state {}",
@@ -518,13 +594,9 @@ impl DownloadService {
         let task = store
             .get_task_internal(task_id)?
             .ok_or(ServiceError::NotFound)?;
-        if task.owner_principal != caller.principal {
-            return Err(ServiceError::PermissionDenied(
-                "task belongs to another principal",
-            ));
-        }
+        Self::ensure_task_access(caller, &task, "receipt")?;
         store
-            .get_latest_receipt(task_id, &caller.principal)?
+            .get_latest_receipt_by_task(task_id, Some(&task.owner_principal))?
             .ok_or(ServiceError::NotFound)
     }
 }

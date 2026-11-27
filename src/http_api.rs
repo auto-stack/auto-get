@@ -25,9 +25,67 @@ struct Envelope {
     #[serde(default)]
     state: Option<String>,
     #[serde(default)]
+    states: Option<Vec<String>>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    source_app_id: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
     cursor: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+fn parse_scope(scope: Option<&str>) -> Result<bool, ServiceError> {
+    match scope {
+        None | Some("owner") => Ok(false),
+        Some("global") => Ok(true),
+        Some(_) => Err(ServiceError::InvalidRequest(
+            "scope must be 'owner' or 'global'".to_owned(),
+        )),
+    }
+}
+
+fn parse_states_filter(
+    single: Option<&str>,
+    multi: Option<&[String]>,
+) -> Result<Option<Vec<TaskState>>, ServiceError> {
+    let single_parsed = match single {
+        None => None,
+        Some(s) => Some(
+            TaskState::parse(s)
+                .ok_or_else(|| ServiceError::InvalidRequest("invalid state filter".to_owned()))?,
+        ),
+    };
+    let multi_parsed = match multi {
+        None => None,
+        Some(list) => {
+            let mut parsed = Vec::with_capacity(list.len());
+            for item in list {
+                let st = TaskState::parse(item).ok_or_else(|| {
+                    ServiceError::InvalidRequest("invalid state filter".to_owned())
+                })?;
+                if !parsed.contains(&st) {
+                    parsed.push(st);
+                }
+            }
+            Some(parsed)
+        }
+    };
+    match (single_parsed, multi_parsed) {
+        (None, None) => Ok(None),
+        (Some(s), None) => Ok(Some(vec![s])),
+        (None, Some(v)) => Ok(Some(v)),
+        (Some(s), Some(v)) => {
+            if v.contains(&s) {
+                Ok(Some(vec![s]))
+            } else {
+                Ok(Some(Vec::new()))
+            }
+        }
+    }
 }
 
 pub async fn serve(listener: TcpListener, service: Arc<DownloadService>) -> std::io::Result<()> {
@@ -146,6 +204,7 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
         "/api/submit" => "submit",
         "/api/get" => "get",
         "/api/list" => "list",
+        "/api/sources" => "sources",
         "/api/pause" => "pause",
         "/api/resume" => "resume",
         "/api/cancel" => "cancel",
@@ -154,7 +213,11 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
         _ => return (404, json!({"error": "not_found"})),
     };
 
-    let caller = match service.authorize(&env.cred, op) {
+    let caller = match op {
+        "sources" => service.authorize_any(&env.cred, &["sources", "list"]),
+        _ => service.authorize(&env.cred, op),
+    };
+    let caller = match caller {
         Ok(c) => c,
         Err(e) => return map_error(e),
     };
@@ -193,25 +256,40 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
             }
         }
         "list" => {
-            let state_filter = match env.state.as_deref() {
-                None => None,
-                Some(s) => match TaskState::parse(s) {
-                    Some(st) => Some(st),
-                    None => {
-                        return (
-                            400,
-                            json!({"error": "invalid_request", "message": "invalid state filter"}),
-                        );
-                    }
-                },
+            let global = match parse_scope(env.scope.as_deref()) {
+                Ok(g) => g,
+                Err(e) => return map_error(e),
             };
+            let states_filter =
+                match parse_states_filter(env.state.as_deref(), env.states.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return map_error(e),
+                };
             let after_seq = env.cursor.unwrap_or(0);
             let limit = env.limit.unwrap_or(50);
-            match service.list(&caller, state_filter, after_seq, limit) {
+            match service.list_filtered(
+                &caller,
+                global,
+                states_filter,
+                env.source_app_id,
+                env.query,
+                after_seq,
+                limit,
+            ) {
                 Ok((tasks, next_cursor)) => (
                     200,
                     json!({"ok": true, "tasks": tasks, "next_cursor": next_cursor}),
                 ),
+                Err(e) => map_error(e),
+            }
+        }
+        "sources" => {
+            let global = match parse_scope(env.scope.as_deref()) {
+                Ok(g) => g,
+                Err(e) => return map_error(e),
+            };
+            match service.list_sources(&caller, global) {
+                Ok(sources) => (200, json!({"ok": true, "sources": sources})),
                 Err(e) => map_error(e),
             }
         }

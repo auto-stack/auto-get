@@ -1,4 +1,5 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -159,6 +160,26 @@ pub struct NewTaskInput {
     pub source_ref: String,
     pub origin_key: String,
     pub managed_target: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TaskQueryFilter {
+    pub owner_principal: Option<String>,
+    pub states: Option<Vec<TaskState>>,
+    pub source_app_id: Option<String>,
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SourceAppSummary {
+    pub source_app_id: String,
+    pub total_count: i64,
+    pub active_count: i64,
+    pub queued_count: i64,
+    pub paused_count: i64,
+    pub completed_count: i64,
+    pub failed_count: i64,
+    pub canceled_count: i64,
 }
 
 pub struct TaskStore {
@@ -328,44 +349,98 @@ impl TaskStore {
         after_seq: i64,
         limit: usize,
     ) -> Result<(Vec<TaskRecord>, Option<i64>), StoreError> {
-        let limit_i64 = (limit.clamp(1, 200)) as i64;
-        let fetch_limit = limit_i64 + 1;
-        let mut out = Vec::new();
-        if let Some(state) = state_filter {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
-                        source_type, source_ref, origin_key, managed_target, state, bytes_written,
-                        total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
-                 FROM tasks
-                 WHERE owner_principal = ?1 AND state = ?2 AND seq > ?3
-                 ORDER BY seq ASC
-                 LIMIT ?4",
-            )?;
-            let rows = stmt.query_map(
-                params![owner_principal, state.as_str(), after_seq, fetch_limit],
-                Self::row_to_task,
-            )?;
-            for row in rows {
-                out.push(row?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
-                        source_type, source_ref, origin_key, managed_target, state, bytes_written,
-                        total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
-                 FROM tasks
-                 WHERE owner_principal = ?1 AND seq > ?2
-                 ORDER BY seq ASC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(
-                params![owner_principal, after_seq, fetch_limit],
-                Self::row_to_task,
-            )?;
-            for row in rows {
-                out.push(row?);
+        let filter = TaskQueryFilter {
+            owner_principal: Some(owner_principal.to_owned()),
+            states: state_filter.map(|s| vec![s]),
+            source_app_id: None,
+            query: None,
+        };
+        self.list_tasks_filtered(&filter, after_seq, limit)
+    }
+
+    pub fn list_tasks_filtered(
+        &self,
+        filter: &TaskQueryFilter,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<(Vec<TaskRecord>, Option<i64>), StoreError> {
+        if let Some(states) = &filter.states {
+            if states.is_empty() {
+                return Ok((Vec::new(), None));
             }
         }
+
+        let limit_i64 = (limit.clamp(1, 200)) as i64;
+        let fetch_limit = limit_i64 + 1;
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_values: Vec<SqlValue> = Vec::new();
+
+        if let Some(owner) = &filter.owner_principal {
+            clauses.push("owner_principal = ?".to_owned());
+            bind_values.push(SqlValue::Text(owner.clone()));
+        }
+
+        if let Some(states) = &filter.states {
+            let placeholders = vec!["?"; states.len()].join(", ");
+            clauses.push(format!("state IN ({placeholders})"));
+            for st in states {
+                bind_values.push(SqlValue::Text(st.as_str().to_owned()));
+            }
+        }
+
+        if let Some(app_id) = &filter.source_app_id {
+            let trimmed = app_id.trim();
+            if !trimmed.is_empty() {
+                clauses.push("source_app_id = ?".to_owned());
+                bind_values.push(SqlValue::Text(trimmed.to_owned()));
+            }
+        }
+
+        if let Some(raw_q) = &filter.query {
+            let trimmed = raw_q.trim();
+            if !trimmed.is_empty() {
+                let escaped = trimmed
+                    .to_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("%{escaped}%");
+                clauses.push(
+                    "(LOWER(managed_target) LIKE ? ESCAPE '\\' \
+                     OR LOWER(source_ref) LIKE ? ESCAPE '\\' \
+                     OR LOWER(source_app_id) LIKE ? ESCAPE '\\' \
+                     OR LOWER(task_id) LIKE ? ESCAPE '\\')"
+                        .to_owned(),
+                );
+                for _ in 0..4 {
+                    bind_values.push(SqlValue::Text(pattern.clone()));
+                }
+            }
+        }
+
+        clauses.push("seq > ?".to_owned());
+        bind_values.push(SqlValue::Integer(after_seq));
+        bind_values.push(SqlValue::Integer(fetch_limit));
+
+        let sql = format!(
+            "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
+                    source_type, source_ref, origin_key, managed_target, state, bytes_written,
+                    total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
+             FROM tasks
+             WHERE {}
+             ORDER BY seq ASC
+             LIMIT ?",
+            clauses.join(" AND ")
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind_values), Self::row_to_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+
         let next_cursor = if out.len() > limit_i64 as usize {
             out.pop();
             out.last().map(|t| t.seq)
@@ -373,6 +448,53 @@ impl TaskStore {
             None
         };
         Ok((out, next_cursor))
+    }
+
+    pub fn list_source_apps(
+        &self,
+        owner_principal: Option<&str>,
+    ) -> Result<Vec<SourceAppSummary>, StoreError> {
+        let mut out = Vec::new();
+        let sql_all = "SELECT source_app_id,
+                COUNT(*) AS total_count,
+                SUM(CASE WHEN state IN ('resolving', 'running', 'verifying') THEN 1 ELSE 0 END) AS active_count,
+                SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END) AS queued_count,
+                SUM(CASE WHEN state = 'paused' THEN 1 ELSE 0 END) AS paused_count,
+                SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END) AS completed_count,
+                SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                SUM(CASE WHEN state = 'canceled' THEN 1 ELSE 0 END) AS canceled_count
+            FROM tasks";
+        if let Some(owner) = owner_principal {
+            let sql = format!(
+                "{sql_all} WHERE owner_principal = ?1 GROUP BY source_app_id ORDER BY MIN(seq) ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![owner], Self::row_to_source_summary)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let sql = format!("{sql_all} GROUP BY source_app_id ORDER BY MIN(seq) ASC");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], Self::row_to_source_summary)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn row_to_source_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceAppSummary> {
+        Ok(SourceAppSummary {
+            source_app_id: row.get(0)?,
+            total_count: row.get(1)?,
+            active_count: row.get(2)?,
+            queued_count: row.get(3)?,
+            paused_count: row.get(4)?,
+            completed_count: row.get(5)?,
+            failed_count: row.get(6)?,
+            canceled_count: row.get(7)?,
+        })
     }
 
     pub fn list_queued(&self) -> Result<Vec<TaskRecord>, StoreError> {
@@ -503,33 +625,55 @@ impl TaskStore {
         task_id: &str,
         owner_principal: &str,
     ) -> Result<Option<ReceiptRecord>, StoreError> {
-        let rec = self
-            .conn
-            .query_row(
-                "SELECT receipt_id, task_id, owner_principal, action, state,
-                        bytes_written, total_bytes, managed_target, error_code, version, created_at
-                 FROM receipts
-                 WHERE task_id = ?1 AND owner_principal = ?2
-                 ORDER BY seq DESC LIMIT 1",
-                params![task_id, owner_principal],
-                |row| {
-                    let state_str: String = row.get(4)?;
-                    Ok(ReceiptRecord {
-                        receipt_id: row.get(0)?,
-                        task_id: row.get(1)?,
-                        owner_principal: row.get(2)?,
-                        action: row.get(3)?,
-                        state: TaskState::parse(&state_str).unwrap_or(TaskState::Failed),
-                        bytes_written: row.get::<_, i64>(5)? as u64,
-                        total_bytes: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                        managed_target: row.get(7)?,
-                        error_code: row.get(8)?,
-                        version: row.get(9)?,
-                        created_at: row.get(10)?,
-                    })
-                },
-            )
-            .optional()?;
+        self.get_latest_receipt_by_task(task_id, Some(owner_principal))
+    }
+
+    pub fn get_latest_receipt_by_task(
+        &self,
+        task_id: &str,
+        owner_principal: Option<&str>,
+    ) -> Result<Option<ReceiptRecord>, StoreError> {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptRecord> {
+            let state_str: String = row.get(4)?;
+            Ok(ReceiptRecord {
+                receipt_id: row.get(0)?,
+                task_id: row.get(1)?,
+                owner_principal: row.get(2)?,
+                action: row.get(3)?,
+                state: TaskState::parse(&state_str).unwrap_or(TaskState::Failed),
+                bytes_written: row.get::<_, i64>(5)? as u64,
+                total_bytes: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                managed_target: row.get(7)?,
+                error_code: row.get(8)?,
+                version: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        };
+        let rec = if let Some(owner) = owner_principal {
+            self.conn
+                .query_row(
+                    "SELECT receipt_id, task_id, owner_principal, action, state,
+                            bytes_written, total_bytes, managed_target, error_code, version, created_at
+                     FROM receipts
+                     WHERE task_id = ?1 AND owner_principal = ?2
+                     ORDER BY seq DESC LIMIT 1",
+                    params![task_id, owner],
+                    map_row,
+                )
+                .optional()?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT receipt_id, task_id, owner_principal, action, state,
+                            bytes_written, total_bytes, managed_target, error_code, version, created_at
+                     FROM receipts
+                     WHERE task_id = ?1
+                     ORDER BY seq DESC LIMIT 1",
+                    params![task_id],
+                    map_row,
+                )
+                .optional()?
+        };
         Ok(rec)
     }
 
@@ -738,5 +882,152 @@ mod tests {
         let r2 = store.get_task_internal(&t2.task_id).unwrap().unwrap();
         assert_eq!(r2.state, TaskState::Queued);
         assert_eq!(r2.bytes_written, 3);
+    }
+
+    #[test]
+    fn filtered_list_pagination_and_source_summaries() {
+        let dir = tempdir().unwrap();
+        let mut store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
+
+        let make = |owner: &str, app: &str, req: &str, url: &str, target: &str| NewTaskInput {
+            owner_principal: owner.to_owned(),
+            source_app_id: app.to_owned(),
+            request_id: req.to_owned(),
+            request_fingerprint: format!("fp:{req}"),
+            source_type: "http".to_owned(),
+            source_ref: url.to_owned(),
+            origin_key: "http://127.0.0.1:8080".to_owned(),
+            managed_target: target.to_owned(),
+        };
+
+        let (t1, _) = store
+            .submit_task(make(
+                "p1",
+                "explorer",
+                "r1",
+                "http://127.0.0.1:8080/Alpha.zip",
+                "C:/dl/Alpha.zip",
+            ))
+            .unwrap();
+        let (t2, _) = store
+            .submit_task(make(
+                "p1",
+                "explorer",
+                "r2",
+                "http://127.0.0.1:8080/Beta.tar",
+                "C:/dl/Beta.tar",
+            ))
+            .unwrap();
+        let (t3, _) = store
+            .submit_task(make(
+                "p2",
+                "reader",
+                "r3",
+                "http://127.0.0.1:8080/Book_100%.epub",
+                "C:/dl/Book_100%.epub",
+            ))
+            .unwrap();
+
+        store
+            .transition_state(
+                &t1.task_id,
+                t1.version,
+                TaskState::Running,
+                10,
+                Some(100),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .transition_state(
+                &t2.task_id,
+                t2.version,
+                TaskState::Completed,
+                20,
+                Some(20),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .transition_state(
+                &t3.task_id,
+                t3.version,
+                TaskState::Failed,
+                0,
+                None,
+                None,
+                None,
+                Some("http_404"),
+                Some("missing"),
+                None,
+            )
+            .unwrap();
+
+        let (page1, cur1) = store
+            .list_tasks_filtered(
+                &TaskQueryFilter {
+                    owner_principal: None,
+                    states: None,
+                    source_app_id: None,
+                    query: None,
+                },
+                0,
+                2,
+            )
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert!(cur1.is_some());
+        let (page2, cur2) = store
+            .list_tasks_filtered(&TaskQueryFilter::default(), cur1.unwrap(), 2)
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].task_id, t3.task_id);
+        assert!(cur2.is_none());
+
+        // Case-insensitive search + LIKE wildcards escaped
+        let (matched, _) = store
+            .list_tasks_filtered(
+                &TaskQueryFilter {
+                    query: Some("100%".to_owned()),
+                    ..TaskQueryFilter::default()
+                },
+                0,
+                50,
+            )
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].task_id, t3.task_id);
+
+        // Combined state + source_app_id filter
+        let (exp_active, _) = store
+            .list_tasks_filtered(
+                &TaskQueryFilter {
+                    source_app_id: Some("explorer".to_owned()),
+                    states: Some(vec![TaskState::Running]),
+                    ..TaskQueryFilter::default()
+                },
+                0,
+                50,
+            )
+            .unwrap();
+        assert_eq!(exp_active.len(), 1);
+        assert_eq!(exp_active[0].task_id, t1.task_id);
+
+        let sources = store.list_source_apps(None).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].source_app_id, "explorer");
+        assert_eq!(sources[0].total_count, 2);
+        assert_eq!(sources[0].active_count, 1);
+        assert_eq!(sources[0].completed_count, 1);
+        assert_eq!(sources[1].source_app_id, "reader");
+        assert_eq!(sources[1].failed_count, 1);
     }
 }

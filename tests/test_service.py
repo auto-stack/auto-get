@@ -20,6 +20,8 @@ BODY = bytes(range(256)) * 4096  # 1 MiB
 BODY_V2 = bytes(reversed(range(256))) * 4096
 CRED_A = "a" * 64
 CRED_B = "b" * 64
+CRED_DESKTOP = "c" * 64
+CRED_DESKTOP_RO = "d" * 64
 IFACE = "downloads.fpack/1"
 
 
@@ -165,6 +167,15 @@ class OriginHandler(BaseHTTPRequestHandler):
                 self.server.second_half_gate.wait(timeout=5)
             return
 
+        if path == "/missing":
+            self.send_response(404)
+            self.send_header("Content-Length", "7")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"missing")
+            self.wfile.flush()
+            return
+
         self.send_response(200)
         self.send_header("Content-Length", str(len(BODY)))
         self.send_header("ETag", '"fast"')
@@ -182,8 +193,9 @@ class ServiceTests(unittest.TestCase):
         self.data_dir = self.root / "data"
         self.allowed_a = self.root / "allowed_a"
         self.allowed_b = self.root / "allowed_b"
+        self.allowed_desktop = self.root / "allowed_desktop"
         self.outside = self.root / "outside"
-        for d in (self.data_dir, self.allowed_a, self.allowed_b, self.outside):
+        for d in (self.data_dir, self.allowed_a, self.allowed_b, self.allowed_desktop, self.outside):
             d.mkdir(parents=True, exist_ok=True)
 
         self.policy_path = self.root / "policy.json"
@@ -213,6 +225,41 @@ class ServiceTests(unittest.TestCase):
                             "source_app_id": "reader",
                             "operations": ["submit", "get", "list", "receipt"],
                             "dir_scopes": [str(self.allowed_b)],
+                        },
+                        {
+                            "cred": CRED_DESKTOP,
+                            "principal": "desktop-center",
+                            "source_app_id": "auto-get",
+                            "operations": [
+                                "submit",
+                                "get",
+                                "list",
+                                "sources",
+                                "pause",
+                                "resume",
+                                "cancel",
+                                "retry",
+                                "receipt",
+                            ],
+                            "global_operations": [
+                                "list",
+                                "sources",
+                                "get",
+                                "pause",
+                                "resume",
+                                "cancel",
+                                "retry",
+                                "receipt",
+                            ],
+                            "dir_scopes": [str(self.allowed_desktop)],
+                        },
+                        {
+                            "cred": CRED_DESKTOP_RO,
+                            "principal": "desktop-ro",
+                            "source_app_id": "auto-get",
+                            "operations": ["get", "list", "sources", "pause", "cancel"],
+                            "global_operations": ["list", "sources", "get"],
+                            "dir_scopes": [],
                         },
                     ]
                 }
@@ -640,6 +687,216 @@ class ServiceTests(unittest.TestCase):
         )
         self.assertNotEqual(second.returncode, 0)
         self.assertIn("instance lock", second.stderr)
+
+    def test_c02_global_auth_isolation_and_spoof_rejection(self):
+        _, port = self.start_daemon()
+        self.origin.hold_second_half = False
+        self.origin.second_half_gate.set()
+
+        # App A submits a task; client attempts to spoof source_app_id and scope.
+        st, sub_a = self.api(
+            port,
+            "/api/submit",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_A,
+                "request_id": "c02-a1",
+                "url": f"{self.origin_url}/small.bin",
+                "target": str(self.allowed_a / "a1.bin"),
+                "source_app_id": "spoofed-app",
+                "scope": "global",
+            },
+        )
+        self.assertEqual(st, 200)
+        tid_a = sub_a["task"]["task_id"]
+        self.assertEqual(sub_a["task"]["source_app_id"], "explorer")
+        self.assertEqual(sub_a["task"]["owner_principal"], "app-a")
+        self.wait_state(port, CRED_A, tid_a, {"completed"})
+
+        # App B cannot read/control/receipt App A's task or request global scope.
+        for ep in ("/api/get", "/api/receipt"):
+            st, body = self.api(
+                port, ep, {"interface_version": IFACE, "cred": CRED_B, "task_id": tid_a}
+            )
+            self.assertEqual(st, 403, body)
+            self.assertEqual(body["error"], "permission_denied")
+
+        for ep in ("/api/list", "/api/sources"):
+            st, body = self.api(
+                port, ep, {"interface_version": IFACE, "cred": CRED_B, "scope": "global"}
+            )
+            self.assertEqual(st, 403, body)
+            self.assertEqual(body["error"], "permission_denied")
+
+        # Read-only global desktop principal can read globally but cannot pause/cancel A's task.
+        st, ro_list = self.api(
+            port,
+            "/api/list",
+            {"interface_version": IFACE, "cred": CRED_DESKTOP_RO, "scope": "global"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual([t["task_id"] for t in ro_list["tasks"]], [tid_a])
+        for ep in ("/api/pause", "/api/cancel"):
+            st, body = self.api(
+                port, ep, {"interface_version": IFACE, "cred": CRED_DESKTOP_RO, "task_id": tid_a}
+            )
+            self.assertEqual(st, 403, body)
+            self.assertEqual(body["error"], "permission_denied")
+
+        # Desktop submit still enforces its own dir_scopes.
+        st, out_scope = self.api(
+            port,
+            "/api/submit",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_DESKTOP,
+                "request_id": "c02-d-bad",
+                "url": f"{self.origin_url}/small.bin",
+                "target": str(self.allowed_a / "escaped.bin"),
+            },
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(out_scope["error"], "permission_denied")
+
+    def test_c02_global_filtering_pagination_sources_and_control(self):
+        _, port = self.start_daemon()
+        self.origin.hold_second_half = False
+        self.origin.second_half_gate.set()
+
+        # Submit 2 tasks from App A (explorer), 1 slow task from App B (reader), 1 from Desktop (auto-get).
+        _, s1 = self.api(
+            port,
+            "/api/submit",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_A,
+                "request_id": "f-1",
+                "url": f"{self.origin_url}/AlphaGuide.bin",
+                "target": str(self.allowed_a / "AlphaGuide.bin"),
+            },
+        )
+        _, s2 = self.api(
+            port,
+            "/api/submit",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_A,
+                "request_id": "f-2",
+                "url": f"{self.origin_url}/missing",
+                "target": str(self.allowed_a / "missing_file"),
+            },
+        )
+        self.wait_state(port, CRED_A, s1["task"]["task_id"], {"completed"})
+        self.wait_state(port, CRED_A, s2["task"]["task_id"], {"failed"})
+
+        _, s3 = self.api(
+            port,
+            "/api/submit",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_B,
+                "request_id": "f-3",
+                "url": f"{self.origin_url}/slow/reader_pack.bin",
+                "target": str(self.allowed_b / "reader_pack.bin"),
+            },
+        )
+        tid_b = s3["task"]["task_id"]
+        self.assertTrue(self.origin.slow_started.acquire(timeout=3))
+
+        _, s4 = self.api(
+            port,
+            "/api/submit",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_DESKTOP,
+                "request_id": "f-4",
+                "url": f"{self.origin_url}/desk_item.bin",
+                "target": str(self.allowed_desktop / "desk_item.bin"),
+            },
+        )
+        self.assertEqual(s4["task"]["source_app_id"], "auto-get")
+        self.wait_state(port, CRED_DESKTOP, s4["task"]["task_id"], {"completed"})
+
+        # Sources endpoint aggregates across all pages and states.
+        st, src_res = self.api(
+            port,
+            "/api/sources",
+            {"interface_version": IFACE, "cred": CRED_DESKTOP, "scope": "global"},
+        )
+        self.assertEqual(st, 200)
+        by_app = {row["source_app_id"]: row for row in src_res["sources"]}
+        self.assertEqual(by_app["explorer"]["total_count"], 2)
+        self.assertEqual(by_app["explorer"]["completed_count"], 1)
+        self.assertEqual(by_app["explorer"]["failed_count"], 1)
+        self.assertEqual(by_app["reader"]["active_count"], 1)
+        self.assertEqual(by_app["auto-get"]["completed_count"], 1)
+
+        # Global paginated list with limit=2 across 4 tasks.
+        seen_ids = []
+        cursor = 0
+        for _ in range(3):
+            st, page = self.api(
+                port,
+                "/api/list",
+                {
+                    "interface_version": IFACE,
+                    "cred": CRED_DESKTOP,
+                    "scope": "global",
+                    "cursor": cursor,
+                    "limit": 2,
+                },
+            )
+            self.assertEqual(st, 200)
+            seen_ids.extend(t["task_id"] for t in page["tasks"])
+            if page["next_cursor"] is None:
+                break
+            cursor = page["next_cursor"]
+        self.assertEqual(len(seen_ids), 4)
+        self.assertEqual(len(set(seen_ids)), 4)
+
+        # Combined filter: source_app_id + states + case-insensitive query.
+        st, filtered = self.api(
+            port,
+            "/api/list",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_DESKTOP,
+                "scope": "global",
+                "source_app_id": "explorer",
+                "states": ["completed"],
+                "query": "alphaguide",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual([t["task_id"] for t in filtered["tasks"]], [s1["task"]["task_id"]])
+
+        # Desktop global control: pause and resume App B's active task, then read its receipt.
+        st, paused = self.api(
+            port,
+            "/api/pause",
+            {"interface_version": IFACE, "cred": CRED_DESKTOP, "task_id": tid_b},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(paused["task"]["state"], "paused")
+        self.assertEqual(paused["task"]["owner_principal"], "app-b")
+        self.assertEqual(paused["task"]["source_app_id"], "reader")
+
+        st, rcp = self.api(
+            port,
+            "/api/receipt",
+            {"interface_version": IFACE, "cred": CRED_DESKTOP, "task_id": tid_b},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(rcp["receipt"]["action"], "pause")
+
+        self.origin.slow_gate.set()
+        st, resumed = self.api(
+            port,
+            "/api/resume",
+            {"interface_version": IFACE, "cred": CRED_DESKTOP, "task_id": tid_b},
+        )
+        self.assertEqual(st, 200)
+        self.wait_state(port, CRED_DESKTOP, tid_b, {"completed"})
 
 
 if __name__ == "__main__":

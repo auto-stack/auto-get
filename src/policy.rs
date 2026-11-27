@@ -16,6 +16,8 @@ struct PolicyEntry {
     #[serde(default)]
     operations: Vec<String>,
     #[serde(default)]
+    global_operations: Vec<String>,
+    #[serde(default)]
     dir_scopes: Vec<String>,
 }
 
@@ -27,7 +29,14 @@ fn default_source_app() -> String {
 pub struct AuthorizedCaller {
     pub principal: String,
     pub source_app_id: String,
+    pub global_operations: Vec<String>,
     pub dir_scopes: Vec<PathBuf>,
+}
+
+impl AuthorizedCaller {
+    pub fn can_global(&self, op: &str) -> bool {
+        self.global_operations.iter().any(|g| g == op)
+    }
 }
 
 #[derive(Debug)]
@@ -47,6 +56,14 @@ impl PolicyLoader {
     }
 
     pub fn authorize(&self, cred: &str, operation: &str) -> Result<AuthorizedCaller, PolicyError> {
+        self.authorize_any(cred, &[operation])
+    }
+
+    pub fn authorize_any(
+        &self,
+        cred: &str,
+        operations: &[&str],
+    ) -> Result<AuthorizedCaller, PolicyError> {
         if cred.is_empty() {
             return Err(PolicyError::PermissionDenied("missing credential"));
         }
@@ -61,7 +78,10 @@ impl PolicyLoader {
             .find(|e| e.cred == cred)
             .ok_or(PolicyError::PermissionDenied("invalid credential"))?;
 
-        if !entry.operations.iter().any(|op| op == operation) {
+        if !operations
+            .iter()
+            .any(|op| entry.operations.iter().any(|allowed| allowed == op))
+        {
             return Err(PolicyError::PermissionDenied("operation not permitted"));
         }
 
@@ -74,6 +94,7 @@ impl PolicyLoader {
         Ok(AuthorizedCaller {
             principal: entry.principal,
             source_app_id: entry.source_app_id,
+            global_operations: entry.global_operations,
             dir_scopes,
         })
     }
@@ -144,5 +165,34 @@ mod tests {
 
         assert!(validate_target_in_scopes(&caller, &allowed.join("a.bin")).is_ok());
         assert!(validate_target_in_scopes(&caller, &outside.join("a.bin")).is_err());
+        assert!(!caller.can_global("list"));
+    }
+
+    #[test]
+    fn policy_parses_global_operations_and_authorize_any() {
+        let dir = tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+
+        let policy_path = dir.path().join("policy.json");
+        let json = serde_json::json!({
+            "entries": [{
+                "cred": "fedcba9876543210",
+                "principal": "desktop-center",
+                "source_app_id": "auto-get",
+                "operations": ["submit", "get", "list"],
+                "global_operations": ["list", "get"],
+                "dir_scopes": [allowed.to_string_lossy()]
+            }]
+        });
+        fs::write(&policy_path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let loader = PolicyLoader::new(policy_path);
+        let caller = loader
+            .authorize_any("fedcba9876543210", &["sources", "list"])
+            .unwrap();
+        assert!(caller.can_global("list"));
+        assert!(caller.can_global("get"));
+        assert!(!caller.can_global("pause"));
     }
 }
