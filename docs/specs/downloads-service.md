@@ -1,0 +1,50 @@
+# AutoGet 后台下载服务规范（downloads-service）
+
+Status: v0.1 baseline; delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (implementation commit `f024aee695859b05331782b4a58e42e7d90d45c6`, AutoLang `a2r-std` baseline `8a61741ae6bea798a92121b63bdbf790eaf76a64`).
+
+## 1. 定位与运行模式
+
+`downloads-service` 是 AutoGet 的单用户 loopback、单实例、SQLite 持久化后台下载服务，接口版本为 `downloads.fpack/1`。
+
+- 启动参数：`--data-dir <DIR> --policy <PATH> [--bind 127.0.0.1:0] [--max-global 4] [--max-per-origin 2] [--port-file <PATH>]`。
+- 单实例锁：启动时在 `<data-dir>/service.lock` 获取独占文件锁，第二实例启动立即失败退出（非 0 退出码）。
+- 就绪输出：绑定监听后向 stdout 打印 `LISTENING <addr>` 并刷新，若指定 `--port-file` 则同步写入监听端口。
+
+## 2. 数据模型与状态机
+
+每条任务记录包含：`seq`（单调自增）、`task_id`、`owner_principal`、`source_app_id`、`request_id`、`source_type`、`source_ref`、`origin_key`、`managed_target`、`state`、`bytes_written`、`total_bytes`、`etag`、`part_path`、`version`、`error_code`、`error_message`、`created_at`、`updated_at`。
+
+- 状态集合：`queued`、`resolving`、`running`、`verifying`、`completed`、`paused`、`failed`、`canceled`。
+- 乐观并发控制：进度与状态流转均校验 `WHERE task_id = ? AND version = ?` 并递增 `version`，过时版本事件返回冲突错误且不覆盖状态。
+- 操作回执：`receipts` 表持久化每次关键状态流转（`submit`、`start`、`pause`、`resume`、`cancel`、`retry`、`complete`、`fail`、`recover_*`），支持通过 `/api/receipt` 读取最新回执。
+
+## 3. 并发调度、暂停与断点续传
+
+- 并发限流：默认全局活动任务上限 `4`、每来源（`scheme://host[:port]`）活动任务上限 `2`，单任务使用 `1` 条 HTTP 连接；`queued` 任务按 `seq ASC` 顺序调度。
+- 暂停语义：调用 `pause` 后停止继续读取网络，待在途写入 `flush` 与 `sync_data` 收口后，持久化 `part_path`、`bytes_written`、`total_bytes` 与强 `etag`（仅接受非 `W/` 的带引号强 ETag）。
+- 续传语义：`resume` 核对磁盘 `.part` 长度与 `bytes_written` 一致且存在强 ETag 时，发送 `Range: bytes=<offset>-`、`If-Range: <etag>` 与 `Accept-Encoding: identity`：
+  - `206 Partial Content`：严格校验 `Content-Range` 起点等于 `offset`、区间合法且 `total` 一致（以及返回时的强 ETag 一致）后追加写入，否则转 `failed`（`invalid_partial_response`）并清理 `.part`。
+  - `200 OK`：若为续传请求（说明服务端忽略 Range 或 `If-Range` 失配），截断并从 0 重写 `.part`，绝不直接追加。
+  - `416 Range Not Satisfiable`：仅当本地 `.part` 长度精确等于已知总长度（或 `Content-Range: bytes */<total>`）时进入发布校验，否则转 `failed`（`range_not_satisfiable`）。
+- 原子不覆盖发布：使用同父目录 `.auto-get-*.part` 暂存，完成 EOF 长度校验与 `sync_all` 后通过硬链接原子发布并删除 `.part`；若目标已存在则拒绝覆盖并保留既有文件。提交发布后的迟到 `cancel` 保留 `completed` 状态。
+
+## 4. HTTP API、幂等与 Policy 鉴权
+
+- `GET /api/health`：返回 HTTP 200 与 `{"status":"ok","interface":"downloads.fpack/1"}`。
+- 任务端点（`POST` JSON 信封，必含 `interface_version == "downloads.fpack/1"` 与 `cred`）：
+  - `/api/submit`：按 `(owner_principal, request_id)` 幂等；同键同参返回原任务（`created: false`），同键异参返回 `409 conflict`。
+  - `/api/get`、`/api/list`（`cursor` + `limit` 稳定分页，可选 `state` 过滤）、`/api/pause`、`/api/resume`、`/api/cancel`、`/api/retry`、`/api/receipt`。
+- 接口版本门：非 `downloads.fpack/1` 返回 `400 unsupported_version`，无状态写入。
+- Policy 鉴权：每次请求实时读取 policy 文件，根据 `cred` 解析 `owner_principal`、`source_app_id`、`operations` 与 `dir_scopes`。拒绝未授权凭据、未授权操作、跨 `owner_principal` 访问，以及父目录不在 `dir_scopes` 内的目标路径（`403 permission_denied`）。
+
+## 5. 重启恢复
+
+服务启动时扫描 SQLite 中未终结任务（`queued`、`resolving`、`running`、`verifying`）：
+- 若 `managed_target` 已存在且长度完整、`.part` 已不存在，则补齐 `completed` 状态与回执；
+- 若 `.part` 存在且具备强 ETag，则以磁盘实际长度更新 `bytes_written` 并置回 `queued` 以便自动续传；
+- 否则清理残余 `.part` 并重置为可重新排队状态。
+
+## 6. 边界与关联规范
+
+- 单文件 CLI 与 `download_core::{Source, DownloadError, download}` 契约见 [HTTP CLI 规范](http-cli.md)。
+- 桌面独立应用 UI、`downloads-fpack` 组件接入、单文件多连接分片与多协议扩展见[产品路线](../roadmap.md)与[下载产品架构](../design/auto-get-download-architecture.md)。

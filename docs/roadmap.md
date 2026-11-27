@@ -5,7 +5,7 @@
 | 里程碑 | 主责与前置 | 产品验收 |
 |---|---|---|
 | HTTP CLI 首版 | AutoGet · [PLAN-001](plans/archived/001-http-cli.md) · [CLI 规范](specs/http-cli.md) | 单 URL 流式保存，退出码与实际结果一致，同名文件和异常响应有真实测试 |
-| HTTP 后台队列与续传 | AutoGet。先验证 SDK 调用、取消、进度、checkpoint 与恢复 | 并行下载受全局和来源限制，暂停和跨重启恢复后字节匹配，远端版本变化时重新下载 |
+| HTTP 后台队列与续传 | AutoGet · [PLAN-002](plans/archived/002-http-queue-service.md) · [服务规范](specs/downloads-service.md) | 并行下载受全局和来源限制，暂停和跨重启恢复后字节匹配，远端版本变化时重新下载 |
 | 下载中心与 App 接入 | AutoGet、Explorer、Reader、AutoOS。Explorer 可先接入。Reader 依赖 AutoUI 的多 daemon 支持 | 桌面冷启，独立界面与嵌入组件管理同一任务，跨 App 授权正确，Reader 的 Notes 功能通过复验 |
 | HTTP 单文件并行分片 | AutoGet。依赖稳定的任务服务、校验与续传 | 同版本合法范围重组正确，范围失配回退单连接，结果逐字节一致 |
 | 智能发现与浏览器交接 | AutoGet、浏览器扩展。依赖产品服务可接收候选 | 同一资源只出现一个候选，用户可以确认，拒绝或接管失败时浏览器下载继续 |
