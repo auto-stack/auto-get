@@ -1,0 +1,266 @@
+// src/back/proxy.at — Download Center backend proxy implementation.
+
+fn svc_base() str {
+    let u = Env.get("DOWNLOADS_SERVICE_URL")
+    if u != "" {
+        return u
+    }
+    return "http://127.0.0.1:17839"
+}
+
+fn svc_cred() str {
+    return Env.get("DOWNLOADS_FP_CRED")
+}
+
+fn target_dir() str {
+    let d = Env.get("DOWNLOADS_TARGET_DIR")
+    if d != "" {
+        return d
+    }
+    let home = Env.get("USERPROFILE")
+    if home != "" {
+        return home + "\\Downloads\\AutoGet"
+    }
+    return "."
+}
+
+fn str_find(s str, sub str) int {
+    let n int = s.len()
+    let m int = sub.len()
+    if m == 0 {
+        return 0
+    }
+    var i int = 0
+    while i + m <= n {
+        if s.substr(i, m) == sub {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn json_esc(s str) str {
+    var out str = ""
+    var i int = 0
+    let n int = s.len()
+    while i < n {
+        let c str = s.substr(i, 1)
+        if c == "\\" {
+            out = out + "\\\\"
+        } else {
+            if c == "\"" {
+                out = out + "\\\""
+            } else {
+                if c == "\n" {
+                    out = out + "\\n"
+                } else {
+                    if c == "\r" {
+                        out = out + "\\r"
+                    } else {
+                        if c == "\t" {
+                            out = out + "\\t"
+                        } else {
+                            out = out + c
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn err_json(code str, msg str) str {
+    return "{\"ok\":false,\"error\":\"" + json_esc(code) + "\",\"message\":\"" + json_esc(msg) + "\"}"
+}
+
+fn svc_post(path str, body_json str) str {
+    try {
+        return http.post_json(svc_base() + path, body_json)
+    } catch {
+        return err_json("service_unreachable", "无法连接到下载服务")
+    }
+}
+
+fn url_filename(url str) str {
+    var clean str = url
+    var q int = str_find(clean, "?")
+    if q >= 0 {
+        clean = clean.substr(0, q)
+    }
+    var h int = str_find(clean, "#")
+    if h >= 0 {
+        clean = clean.substr(0, h)
+    }
+    var i int = clean.len() - 1
+    while i >= 0 {
+        if clean.substr(i, 1) == "/" {
+            let name = clean.substr(i + 1, clean.len() - i - 1)
+            if name != "" {
+                return name
+            }
+            return "download.bin"
+        }
+        i = i - 1
+    }
+    return "download.bin"
+}
+
+fn join_path(dir str, name str) str {
+    let last = dir.substr(dir.len() - 1, 1)
+    if last == "/" || last == "\\" {
+        return dir + name
+    }
+    return dir + "/" + name
+}
+
+fn states_json_for(tab str) str {
+    if tab == "downloading" {
+        return "[\"resolving\",\"running\",\"verifying\"]"
+    }
+    if tab == "queued" {
+        return "[\"queued\"]"
+    }
+    if tab == "paused" {
+        return "[\"paused\"]"
+    }
+    if tab == "completed" {
+        return "[\"completed\"]"
+    }
+    if tab == "failed" {
+        return "[\"failed\"]"
+    }
+    return ""
+}
+
+fn extract_json_str(raw str, key str) str {
+    let needle = "\"" + key + "\":\""
+    let start = str_find(raw, needle)
+    if start < 0 {
+        return ""
+    }
+    var i int = start + needle.len()
+    let n int = raw.len()
+    var out str = ""
+    while i < n {
+        let c str = raw.substr(i, 1)
+        if c == "\\" && i + 1 < n {
+            let nxt str = raw.substr(i + 1, 1)
+            out = out + nxt
+            i = i + 2
+        } else {
+            if c == "\"" {
+                return out
+            }
+            out = out + c
+            i = i + 1
+        }
+    }
+    return ""
+}
+
+pub fn dc_health() str {
+    return svc_post("/api/health", "{}")
+}
+
+pub fn dc_snapshot(source_app_id str, status_tab str, query str, cursor int, limit int) str {
+    let cred = svc_cred()
+    if cred == "" {
+        return err_json("missing_credential", "未配置下载中心凭据")
+    }
+    let src_req = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"scope\":\"global\"}"
+    let src_raw = svc_post("/api/sources", src_req)
+    if str_find(src_raw, "service_unreachable") >= 0 {
+        return src_raw
+    }
+
+    var list_req str = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"scope\":\"global\",\"cursor\":" + ("" + cursor) + ",\"limit\":" + ("" + limit)
+    if source_app_id != "" && source_app_id != "all" {
+        list_req = list_req + ",\"source_app_id\":\"" + json_esc(source_app_id) + "\""
+    }
+    let st = states_json_for(status_tab)
+    if st != "" {
+        list_req = list_req + ",\"states\":" + st
+    }
+    if query != "" {
+        list_req = list_req + ",\"query\":\"" + json_esc(query) + "\""
+    }
+    list_req = list_req + "}"
+    let list_raw = svc_post("/api/list", list_req)
+    return "{\"ok\":true,\"sources_raw\":" + src_raw + ",\"list_raw\":" + list_raw + "}"
+}
+
+pub fn dc_submit(request_id str, url str, filename str) str {
+    let cred = svc_cred()
+    if cred == "" {
+        return err_json("missing_credential", "未配置下载中心凭据")
+    }
+    if url == "" {
+        return err_json("invalid_request", "请输入下载链接")
+    }
+    var fname str = filename
+    if fname == "" {
+        fname = url_filename(url)
+    }
+    var target str = fname
+    if str_find(fname, "/") < 0 && str_find(fname, "\\") < 0 && str_find(fname, ":") < 0 {
+        target = join_path(target_dir(), fname)
+    }
+    let body = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"request_id\":\"" + json_esc(request_id) + "\",\"url\":\"" + json_esc(url) + "\",\"target\":\"" + json_esc(target) + "\"}"
+    return svc_post("/api/submit", body)
+}
+
+pub fn dc_action(task_id str, action str) str {
+    let cred = svc_cred()
+    if cred == "" {
+        return err_json("missing_credential", "未配置下载中心凭据")
+    }
+    var ep str = ""
+    if action == "pause" {
+        ep = "/api/pause"
+    } else {
+        if action == "resume" {
+            ep = "/api/resume"
+        } else {
+            if action == "cancel" {
+                ep = "/api/cancel"
+            } else {
+                if action == "retry" {
+                    ep = "/api/retry"
+                } else {
+                    if action == "receipt" {
+                        ep = "/api/receipt"
+                    }
+                }
+            }
+        }
+    }
+    if ep == "" {
+        return err_json("invalid_action", "不支持的操作: " + action)
+    }
+    let body = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"task_id\":\"" + json_esc(task_id) + "\"}"
+    return svc_post(ep, body)
+}
+
+pub fn dc_open_dir(task_id str) str {
+    let cred = svc_cred()
+    if cred == "" {
+        return err_json("missing_credential", "未配置下载中心凭据")
+    }
+    let body = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"task_id\":\"" + json_esc(task_id) + "\"}"
+    let raw = svc_post("/api/get", body)
+    let target = extract_json_str(raw, "managed_target")
+    if target == "" {
+        return raw
+    }
+    let dry = Env.get("DOWNLOADS_OPEN_DIR_DRYRUN") == "1"
+    if dry {
+        return "{\"ok\":true,\"dry_run\":true,\"path\":\"" + json_esc(target) + "\"}"
+    }
+    var exe str = "explorer.exe"
+    var sel str = "/select," + target
+    let pid = process.spawn([exe, sel])
+    return "{\"ok\":true,\"pid\":" + ("" + pid) + ",\"path\":\"" + json_esc(target) + "\"}"
+}

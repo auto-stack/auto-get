@@ -1,0 +1,207 @@
+// fp_download_list.at — Embeddable download task list (compact cards & queue table).
+use fp_download_progress: FpDownloadProgress
+
+type FpTaskView {
+    task_id str
+    file_name str
+    source_app_id str
+    source_app_name str
+    host_domain str
+    save_dir str
+    managed_target str
+    state str
+    state_label str
+    bytes_written int
+    total_bytes int
+    progress_pct int
+    indeterminate bool
+    size_label str
+    speed_label str
+    eta_label str
+    version int
+    error_code str
+    error_message str
+    can_pause bool
+    can_resume bool
+    can_cancel bool
+    can_retry bool
+    can_open_dir bool
+    primary_action str
+    primary_label str
+    action_payload str
+}
+
+widget FpDownloadList (items: []FpTaskView, selected_id: str, loading: bool, error_msg: str, empty_msg: str, compact: bool, show_source: bool, on_select: msg, on_action: msg, on_retry_connect: msg) {
+    msg {
+        Select(str),
+        Action(str),
+        RetryConnect,
+    }
+
+    view {
+        col {
+            style: "w-full items-stretch gap-2"
+
+            if .error_msg != "" {
+                row {
+                    style: "w-full items-center justify-between gap-2 px-3 py-2 rounded-lg border border-destructive/30 bg-destructive/10"
+                    row {
+                        style: "items-center gap-2 min-w-0"
+                        icon (name: "alert-triangle", size: 15, style: "text-destructive shrink-0") {}
+                        text .error_msg { style: "text-xs text-destructive truncate" }
+                    }
+                    button {
+                        onclick: .RetryConnect
+                        style: "h-7 w-auto border border-border px-2.5 rounded-md bg-background text-xs font-medium text-foreground hover:bg-accent shrink-0"
+                        text "重新连接" { style: "text-xs" }
+                    }
+                }
+            }
+
+            if .items.len() == 0 {
+                if .loading {
+                    row {
+                        style: "w-full items-center justify-center py-8"
+                        text "正在加载下载任务..." { style: "text-sm text-muted-foreground" }
+                    }
+                } else {
+                    row {
+                        style: "w-full items-center justify-center py-8 px-4 rounded-lg border border-dashed border-border bg-card/40"
+                        text .empty_msg { style: "text-sm text-muted-foreground" }
+                    }
+                }
+            } else {
+                if .compact {
+                    col {
+                        style: "w-full items-stretch gap-2.5"
+                        for item in .items {
+                            col {
+                                style: "w-full items-stretch gap-2 p-3 rounded-xl border border-border bg-card hover:border-primary/30 transition-colors"
+
+                                row {
+                                    style: "w-full items-center justify-between gap-3"
+                                    button {
+                                        onclick: .Select(item.task_id)
+                                        style: "flex-1 min-w-0 border-0 bg-transparent p-0 text-left flex items-center gap-2.5 cursor-pointer"
+                                        span {
+                                            style: "w-9 h-9 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0"
+                                            icon (name: "file", size: 18) {}
+                                        }
+                                        col {
+                                            style: "min-w-0 gap-0.5"
+                                            text item.file_name { style: "text-sm font-semibold text-foreground truncate" }
+                                            if item.state == "failed" {
+                                                text `${item.state_label} · ${item.error_message}` { style: "text-xs text-destructive truncate" }
+                                            } else {
+                                                if item.speed_label != "" {
+                                                    text `${item.state_label} · ${item.size_label} · ${item.speed_label}` { style: "text-xs text-muted-foreground truncate tabular-nums" }
+                                                } else {
+                                                    text `${item.state_label} · ${item.size_label}` { style: "text-xs text-muted-foreground truncate tabular-nums" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if item.primary_action != "" {
+                                        button {
+                                            onclick: .Action(item.action_payload)
+                                            style: "h-7 w-auto border-0 px-3 rounded-md bg-primary/10 text-primary text-xs font-medium hover:bg-primary/20 shrink-0 cursor-pointer"
+                                            text item.primary_label { style: "text-xs font-medium" }
+                                        }
+                                    }
+                                }
+
+                                if item.state == "running" || item.state == "resolving" || item.state == "verifying" || item.state == "paused" || item.state == "queued" {
+                                    FpDownloadProgress(
+                                        state: item.state,
+                                        progress_pct: item.progress_pct,
+                                        indeterminate: item.indeterminate,
+                                        bytes_label: "",
+                                        speed_label: ""
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    col {
+                        style: "w-full items-stretch divide-y divide-border"
+                        row {
+                            style: "w-full items-center gap-3 px-4 py-2 text-xs font-medium text-muted-foreground bg-muted/30"
+                            text "文件" { style: "flex-1 min-w-0 text-xs text-muted-foreground" }
+                            text "状态" { style: "w-24 text-xs text-muted-foreground shrink-0" }
+                            text "进度" { style: "w-36 text-xs text-muted-foreground shrink-0" }
+                            text "速度" { style: "w-20 text-right text-xs text-muted-foreground shrink-0" }
+                        }
+                        for item in .items {
+                            button {
+                                onclick: .Select(item.task_id)
+                                style: "w-full border-0 bg-transparent flex items-center gap-3 px-4 py-2.5 text-left hover:bg-accent/50 transition-colors cursor-pointer"
+
+                                row {
+                                    style: "flex-1 min-w-0 items-center gap-2.5"
+                                    span {
+                                        style: "w-8 h-8 rounded-md bg-primary/10 text-primary flex items-center justify-center shrink-0"
+                                        icon (name: "file", size: 16) {}
+                                    }
+                                    col {
+                                        style: "min-w-0 gap-0.5"
+                                        text item.file_name { style: "text-sm font-medium text-foreground truncate" }
+                                        if .show_source {
+                                            text item.source_app_name { style: "text-xs text-muted-foreground truncate" }
+                                        }
+                                    }
+                                }
+
+                                row {
+                                    style: "w-24 shrink-0"
+                                    if item.state == "completed" {
+                                        span {
+                                            style: "px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 text-xs font-medium"
+                                            text item.state_label { style: "text-xs" }
+                                        }
+                                    } else {
+                                        if item.state == "paused" {
+                                            span {
+                                                style: "px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 text-xs font-medium"
+                                                text item.state_label { style: "text-xs" }
+                                            }
+                                        } else {
+                                            if item.state == "failed" {
+                                                span {
+                                                    style: "px-2 py-0.5 rounded-full bg-destructive/15 text-destructive text-xs font-medium"
+                                                    text item.state_label { style: "text-xs" }
+                                                }
+                                            } else {
+                                                span {
+                                                    style: "px-2 py-0.5 rounded-full bg-primary/15 text-primary text-xs font-medium"
+                                                    text item.state_label { style: "text-xs" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                row {
+                                    style: "w-36 shrink-0"
+                                    FpDownloadProgress(
+                                        state: item.state,
+                                        progress_pct: item.progress_pct,
+                                        indeterminate: item.indeterminate,
+                                        bytes_label: "",
+                                        speed_label: ""
+                                    )
+                                }
+
+                                if item.speed_label != "" {
+                                    text item.speed_label { style: "w-20 text-right text-xs text-foreground tabular-nums shrink-0" }
+                                } else {
+                                    text "—" { style: "w-20 text-right text-xs text-muted-foreground tabular-nums shrink-0" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

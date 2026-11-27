@@ -1,0 +1,407 @@
+// verify-host/src/front/app.at — Independent verification host consuming downloadsfp.
+use back.api: vh_health, vh_list, vh_submit, vh_action, vh_open_dir
+use downloadsfp.fp_download_button: FpDownloadButton
+use downloadsfp.fp_download_list: FpDownloadList, FpTaskView
+
+fn str_find(s str, sub str) int {
+    let n int = s.len()
+    let m int = sub.len()
+    if m == 0 {
+        return 0
+    }
+    var i int = 0
+    while i + m <= n {
+        if s.substr(i, m) == sub {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn to_obj(raw str) {
+    let probe str = "" + raw
+    if probe == "[object Object]" {
+        return raw
+    }
+    var s str = raw
+    try {
+        let v = json.parse(raw)
+        let txt str = "" + v
+        if txt != "[object Object]" && (txt.substr(0, 1) == "{" || txt.substr(0, 1) == "[") {
+            s = txt
+        } else {
+            return v
+        }
+    } catch { }
+    return json.parse(s)
+}
+
+fn path_basename(p str) str {
+    if p == "" {
+        return "未知文件"
+    }
+    var i int = p.len() - 1
+    while i >= 0 {
+        let c str = p.substr(i, 1)
+        if c == "/" || c == "\\" {
+            return p.substr(i + 1, p.len() - i - 1)
+        }
+        i = i - 1
+    }
+    return p
+}
+
+fn path_parent(p str) str {
+    if p == "" {
+        return "—"
+    }
+    var i int = p.len() - 1
+    while i >= 0 {
+        let c str = p.substr(i, 1)
+        if c == "/" || c == "\\" {
+            return p.substr(0, i)
+        }
+        i = i - 1
+    }
+    return "—"
+}
+
+fn state_label_of(st str) str {
+    if st == "queued" { return "排队中" }
+    if st == "resolving" || st == "running" || st == "verifying" { return "下载中" }
+    if st == "paused" { return "已暂停" }
+    if st == "completed" { return "已完成" }
+    if st == "failed" { return "下载失败" }
+    if st == "canceled" { return "已取消" }
+    return st
+}
+
+fn format_bytes(b int) str {
+    if b < 1024 { return `${b} B` }
+    if b < 1048576 {
+        let kb int = b / 1024
+        return `${kb} KB`
+    }
+    let mb int = b / 1048576
+    return `${mb} MB`
+}
+
+widget App {
+    msg {
+        Init,
+        Tick,
+        EditUrl(str),
+        SubmitDownload,
+        SelectTask(str),
+        ListAction(str),
+        RetryConnect,
+    }
+
+    model {
+        var interval int = 1000
+        var running str = "true"
+        var dark_mode bool = false
+        var accent_color str = "indigo"
+
+        var url_input str = ""
+        var request_id str = ""
+        var req_seq int = 1
+        var selected_id str = ""
+        var items []FpTaskView = []
+        var loading bool = false
+        var connected bool = true
+        var error_msg str = ""
+        var submit_error str = ""
+        var notice str = ""
+    }
+
+    design {
+        theme: "default"
+        mode: "light"
+    }
+
+    view {
+        col {
+            style: "w-full min-h-screen bg-background text-foreground p-4 gap-3"
+            row {
+                style: "w-full items-center justify-between"
+                text "下载" { style: "text-lg font-bold text-foreground" }
+                if .notice != "" {
+                    text .notice { style: "text-xs text-muted-foreground" }
+                }
+            }
+
+            row {
+                style: "w-full items-center gap-2"
+                input {
+                    value: .url_input
+                    oninput: .EditUrl
+                    placeholder: "输入资源 URL 提交下载"
+                    style: "flex-1 h-8 px-3 rounded-md border border-border bg-card text-xs text-foreground outline-none focus:border-primary"
+                }
+                FpDownloadButton(
+                    label: "下载",
+                    disabled: .url_input == "",
+                    on_submit: .SubmitDownload
+                )
+            }
+
+            if .submit_error != "" {
+                text .submit_error { style: "text-xs text-destructive" }
+            }
+
+            FpDownloadList(
+                items: .items,
+                selected_id: .selected_id,
+                loading: .loading,
+                error_msg: .error_msg,
+                empty_msg: "暂无下载任务",
+                compact: true,
+                show_source: false,
+                on_select: .SelectTask,
+                on_action: .ListAction,
+                on_retry_connect: .RetryConnect
+            )
+        }
+    }
+
+    on {
+        .Init -> {
+            .loading = true
+            var healthy bool = false
+            try {
+                let h = to_obj(vh_health())
+                if h.status == "ok" && h.interface == "downloads.fpack/1" {
+                    healthy = true
+                }
+            } catch { }
+            if !healthy {
+                .connected = false
+                .error_msg = "下载服务不可用"
+                .loading = false
+            } else {
+                .connected = true
+                .error_msg = ""
+                let raw = vh_list(0, 50)
+                .ApplyList(raw)
+            }
+        }
+
+        .Tick -> {
+            if .connected {
+                let raw = vh_list(0, 50)
+                .ApplyList(raw)
+            }
+        }
+
+        .RetryConnect -> {
+            .loading = true
+            .error_msg = ""
+            var healthy bool = false
+            try {
+                let h = to_obj(vh_health())
+                if h.status == "ok" && h.interface == "downloads.fpack/1" {
+                    healthy = true
+                }
+            } catch { }
+            if !healthy {
+                .connected = false
+                .error_msg = "下载服务不可用"
+                .loading = false
+            } else {
+                .connected = true
+                let raw = vh_list(0, 50)
+                .ApplyList(raw)
+            }
+        }
+
+        .EditUrl(v) -> {
+            .url_input = v
+        }
+
+        .SubmitDownload -> {
+            if .request_id == "" {
+                .req_seq = .req_seq + 1
+                .request_id = `vh-req-${.req_seq}`
+            }
+            let res_raw = vh_submit(.request_id, .url_input, "")
+            var ok bool = false
+            var err_txt str = "提交失败"
+            try {
+                let d = to_obj(res_raw)
+                if d.ok == true {
+                    ok = true
+                    try { .selected_id = "" + d.task.task_id } catch { }
+                } else {
+                    try { err_txt = "" + d.message } catch { }
+                }
+            } catch { }
+            if ok {
+                .url_input = ""
+                .request_id = ""
+                .submit_error = ""
+                let raw = vh_list(0, 50)
+                .ApplyList(raw)
+            } else {
+                .submit_error = err_txt
+            }
+        }
+
+        .SelectTask(tid) -> {
+            .selected_id = tid
+        }
+
+        .ListAction(payload) -> {
+            var act str = payload
+            var tid str = .selected_id
+            let colon int = str_find(payload, ":")
+            if colon >= 0 {
+                act = payload.substr(0, colon)
+                tid = payload.substr(colon + 1, payload.len() - colon - 1)
+            }
+            if tid != "" {
+                if act == "open_dir" {
+                    let res_raw = vh_open_dir(tid)
+                    try {
+                        let d = to_obj(res_raw)
+                        if d.ok == true {
+                            .notice = `已定位: ${d.path}`
+                        } else {
+                            .notice = `打开失败: ${d.message}`
+                        }
+                    } catch { }
+                } else {
+                    let res_raw = vh_action(tid, act)
+                    var ok bool = false
+                    try {
+                        let d = to_obj(res_raw)
+                        if d.ok == true { ok = true }
+                    } catch { }
+                    if ok {
+                        let raw = vh_list(0, 50)
+                        .ApplyList(raw)
+                    }
+                }
+            }
+        }
+
+        .ApplyList(raw) -> {
+            .loading = false
+            if raw == "" {
+                .connected = false
+                .error_msg = "下载服务未响应"
+                return
+            }
+            var ok bool = false
+            var doc = json.parse("{}")
+            try {
+                doc = to_obj(raw)
+                if doc.ok == true { ok = true }
+            } catch { }
+            if !ok {
+                .connected = false
+                .error_msg = "下载服务暂时不可用"
+                return
+            }
+            .connected = true
+            .error_msg = ""
+
+            var next_items []FpTaskView = []
+            try {
+                for t in doc.tasks {
+                    let tid str = "" + t.task_id
+                    let st str = "" + t.state
+                    let bw int = t.bytes_written
+                    var tb int = -1
+                    var has_total bool = false
+                    try {
+                        if t.total_bytes != null {
+                            tb = t.total_bytes
+                            if tb > 0 { has_total = true }
+                        }
+                    } catch { }
+                    let ver int = t.version
+                    let target str = "" + t.managed_target
+                    var emsg str = ""
+                    var ecode str = ""
+                    try { if t.error_code != null { ecode = "" + t.error_code } } catch { }
+                    try { if t.error_message != null { emsg = "" + t.error_message } } catch { }
+
+                    var pct int = 0
+                    var indet bool = false
+                    var size_lbl str = format_bytes(bw)
+                    if st == "completed" {
+                        pct = 100
+                        if has_total { size_lbl = format_bytes(tb) }
+                    } else {
+                        if has_total {
+                            pct = (bw * 100) / tb
+                            if pct > 100 { pct = 100 }
+                            size_lbl = `${format_bytes(bw)} / ${format_bytes(tb)}`
+                        } else {
+                            if st == "running" || st == "resolving" || st == "verifying" {
+                                indet = true
+                            }
+                        }
+                    }
+
+                    let can_p bool = st == "queued" || st == "resolving" || st == "running"
+                    let can_r bool = st == "paused"
+                    let can_c bool = st == "queued" || st == "resolving" || st == "running" || st == "verifying" || st == "paused"
+                    let can_rt bool = st == "failed" || st == "canceled"
+                    let can_od bool = st == "completed"
+
+                    var p_act str = ""
+                    var p_lbl str = ""
+                    if can_p { p_act = "pause"; p_lbl = "暂停" }
+                    else {
+                        if can_r { p_act = "resume"; p_lbl = "继续" }
+                        else {
+                            if can_od { p_act = "open_dir"; p_lbl = "打开目录" }
+                            else {
+                                if can_rt { p_act = "retry"; p_lbl = "重试" }
+                            }
+                        }
+                    }
+
+                    var act_pay str = ""
+                    if p_act != "" {
+                        act_pay = `${p_act}:${tid}`
+                    }
+
+                    next_items.push(FpTaskView {
+                        task_id: tid,
+                        file_name: path_basename(target),
+                        source_app_id: "" + t.source_app_id,
+                        source_app_name: "" + t.source_app_id,
+                        host_domain: "",
+                        save_dir: path_parent(target),
+                        managed_target: target,
+                        state: st,
+                        state_label: state_label_of(st),
+                        bytes_written: bw,
+                        total_bytes: tb,
+                        progress_pct: pct,
+                        indeterminate: indet,
+                        size_label: size_lbl,
+                        speed_label: "",
+                        eta_label: "未知",
+                        version: ver,
+                        error_code: ecode,
+                        error_message: emsg,
+                        can_pause: can_p,
+                        can_resume: can_r,
+                        can_cancel: can_c,
+                        can_retry: can_rt,
+                        can_open_dir: can_od,
+                        primary_action: p_act,
+                        primary_label: p_lbl,
+                        action_payload: act_pay,
+                    })
+                }
+            } catch { }
+            .items = next_items
+        }
+    }
+}

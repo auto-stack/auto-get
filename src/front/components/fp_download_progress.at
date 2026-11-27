@@ -1,0 +1,69 @@
+// fp_download_progress.at — Progress bar and metrics for a download task.
+widget FpDownloadProgress(state: str, progress_pct: int, indeterminate: bool, bytes_label: str, speed_label: str) {
+    view {
+        col {
+            style: "w-full gap-1"
+            row {
+                style: "w-full items-center gap-2"
+                // Track
+                row {
+                    style: "flex-1 h-2 rounded-full bg-muted overflow-hidden"
+                    if .indeterminate {
+                        span { style: "h-full w-1/3 rounded-full bg-primary animate-pulse" }
+                    } else {
+                        if .state == "completed" {
+                            span {
+                                style: "h-full rounded-full bg-emerald-500 transition-all"
+                                style_obj: { width: `${.progress_pct}%` }
+                            }
+                        } else {
+                            if .state == "paused" {
+                                span {
+                                    style: "h-full rounded-full bg-amber-500 transition-all"
+                                    style_obj: { width: `${.progress_pct}%` }
+                                }
+                            } else {
+                                if .state == "failed" {
+                                    span {
+                                        style: "h-full rounded-full bg-destructive transition-all"
+                                        style_obj: { width: `${.progress_pct}%` }
+                                    }
+                                } else {
+                                    if .state == "queued" {
+                                        span {
+                                            style: "h-full rounded-full bg-slate-400 transition-all"
+                                            style_obj: { width: `${.progress_pct}%` }
+                                        }
+                                    } else {
+                                        span {
+                                            style: "h-full rounded-full bg-primary transition-all"
+                                            style_obj: { width: `${.progress_pct}%` }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if .indeterminate {
+                    text "—" { style: "w-10 text-right text-xs text-muted-foreground tabular-nums shrink-0" }
+                } else {
+                    if .state == "failed" {
+                        text "—" { style: "w-10 text-right text-xs text-muted-foreground tabular-nums shrink-0" }
+                    } else {
+                        text `${.progress_pct}%` { style: "w-10 text-right text-xs text-foreground tabular-nums shrink-0" }
+                    }
+                }
+            }
+            if .bytes_label != "" {
+                row {
+                    style: "w-full items-center justify-between gap-2"
+                    text .bytes_label { style: "text-xs text-muted-foreground tabular-nums" }
+                    if .speed_label != "" {
+                        text .speed_label { style: "text-xs text-muted-foreground tabular-nums" }
+                    }
+                }
+            }
+        }
+    }
+}

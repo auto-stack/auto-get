@@ -1,0 +1,327 @@
+// app.at — Standalone AutoGet Download Center shell (v2 layout).
+use downloads_store: DownloadsStore
+use components.fp_download_list: FpDownloadList
+use components.fp_download_progress: FpDownloadProgress
+
+widget App {
+    msg {
+        Init,
+        Tick,
+        SelectApp(str),
+        SelectStatus(str),
+        SearchInput(str),
+        LoadMore,
+        SelectTask(str),
+        ListAction(str),
+        RetryConnect,
+        OpenNewDialog,
+        CloseNewDialog,
+        EditNewUrl(str),
+        EditNewFilename(str),
+        SubmitNew,
+        RunDetailAction(str),
+    }
+
+    model {
+        var interval int = 1000
+        var running str = "true"
+        var dark_mode bool = false
+        var accent_color str = "indigo"
+    }
+
+    design {
+        theme: "default"
+        mode: "light"
+    }
+
+    view {
+        col {
+            style: "w-full h-screen bg-background text-foreground"
+
+            row {
+                style: "flex-1 min-h-0 w-full"
+
+                // 1. Left App Icon Rail
+                col {
+                    style: "w-20 shrink-0 border-r border-border bg-card/60 py-3 px-1.5 items-center gap-2"
+                    for nav in .store.sources {
+                        if nav.app_id == .store.active_app {
+                            button {
+                                onclick: .SelectApp(nav.app_id)
+                                style: "w-16 py-2 border-0 rounded-xl bg-primary/15 text-primary flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer"
+                                icon (name: nav.icon_name, size: 18) {}
+                                text nav.label { style: "text-[10px] leading-tight truncate max-w-full" }
+                            }
+                        } else {
+                            button {
+                                onclick: .SelectApp(nav.app_id)
+                                style: "w-16 py-2 border-0 rounded-xl bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer"
+                                icon (name: nav.icon_name, size: 18) {}
+                                text nav.label { style: "text-[10px] leading-tight truncate max-w-full" }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Center Queue Area
+                col {
+                    style: "flex-1 min-w-0 h-full bg-background"
+
+                    // Top Title, Search & New Download Bar
+                    row {
+                        style: "w-full items-center justify-between gap-4 px-6 py-4 border-b border-border"
+                        if .store.active_app == "all" {
+                            text "全部下载" { style: "text-xl font-bold text-foreground shrink-0" }
+                        } else {
+                            text .store.active_app { style: "text-xl font-bold text-foreground shrink-0" }
+                        }
+
+                        row {
+                            style: "items-center gap-3 flex-1 justify-end"
+                            input {
+                                value: .store.search_query
+                                oninput: .SearchInput
+                                placeholder: "搜索任务"
+                                style: "h-9 w-64 px-3 rounded-lg border border-border bg-card text-sm text-foreground outline-none focus:border-primary"
+                            }
+                            button {
+                                onclick: .OpenNewDialog
+                                style: "h-9 w-auto border-0 inline-flex items-center gap-1.5 px-4 rounded-lg bg-primary text-primary-foreground text-sm font-medium shadow-sm hover:bg-primary/90 shrink-0 cursor-pointer"
+                                icon (name: "plus", size: 15) {}
+                                text "新建下载" { style: "text-sm font-medium" }
+                            }
+                        }
+                    }
+
+                    // Status Filter Tabs
+                    row {
+                        style: "w-full items-center gap-2 px-6 py-2.5 border-b border-border bg-card/30"
+                        button {
+                            onclick: .SelectStatus("all")
+                            style: "h-8 w-auto border-0 px-3 rounded-md bg-transparent text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                            text "全部" { style: "text-xs" }
+                        }
+                        button {
+                            onclick: .SelectStatus("downloading")
+                            style: "h-8 w-auto border-0 px-3 rounded-md bg-transparent text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                            text "下载中" { style: "text-xs" }
+                        }
+                        button {
+                            onclick: .SelectStatus("queued")
+                            style: "h-8 w-auto border-0 px-3 rounded-md bg-transparent text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                            text "排队中" { style: "text-xs" }
+                        }
+                        button {
+                            onclick: .SelectStatus("paused")
+                            style: "h-8 w-auto border-0 px-3 rounded-md bg-transparent text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                            text "已暂停" { style: "text-xs" }
+                        }
+                        button {
+                            onclick: .SelectStatus("completed")
+                            style: "h-8 w-auto border-0 px-3 rounded-md bg-transparent text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                            text "已完成" { style: "text-xs" }
+                        }
+                        button {
+                            onclick: .SelectStatus("failed")
+                            style: "h-8 w-auto border-0 px-3 rounded-md bg-transparent text-foreground hover:bg-accent text-xs font-medium cursor-pointer"
+                            text "失败" { style: "text-xs" }
+                        }
+                    }
+
+                    // Inline New Download Panel
+                    if .store.new_dialog_open {
+                        col {
+                            style: "w-full gap-2 px-6 py-3 border-b border-border bg-primary/5"
+                            row {
+                                style: "w-full items-center gap-2"
+                                input {
+                                    value: .store.new_url
+                                    oninput: .EditNewUrl
+                                    placeholder: "输入 HTTP/HTTPS 下载链接"
+                                    style: "flex-1 h-9 px-3 rounded-md border border-border bg-background text-sm text-foreground outline-none focus:border-primary"
+                                }
+                                input {
+                                    value: .store.new_filename
+                                    oninput: .EditNewFilename
+                                    placeholder: "保存文件名（可选）"
+                                    style: "w-48 h-9 px-3 rounded-md border border-border bg-background text-sm text-foreground outline-none focus:border-primary"
+                                }
+                                button {
+                                    onclick: .SubmitNew
+                                    style: "h-9 w-auto border-0 px-4 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 cursor-pointer"
+                                    text "开始下载" { style: "text-xs font-medium" }
+                                }
+                                button {
+                                    onclick: .CloseNewDialog
+                                    style: "h-9 w-auto border border-border px-3 rounded-md bg-background text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                    text "取消" { style: "text-xs" }
+                                }
+                            }
+                            if .store.new_error != "" {
+                                text .store.new_error { style: "text-xs text-destructive" }
+                            }
+                        }
+                    }
+
+                    // Queue List via Shared FpDownloadList
+                    col {
+                        style: "flex-1 min-h-0 overflow-y-auto px-4 py-3"
+                        FpDownloadList(
+                            items: .store.tasks,
+                            selected_id: .store.selected_id,
+                            loading: .store.loading,
+                            error_msg: .store.error_msg,
+                            empty_msg: "当前筛选条件下没有下载任务",
+                            compact: false,
+                            show_source: .store.active_app == "all",
+                            on_select: .SelectTask,
+                            on_action: .ListAction,
+                            on_retry_connect: .RetryConnect
+                        )
+
+                        if .store.next_cursor > 0 {
+                            row {
+                                style: "w-full justify-center py-3"
+                                button {
+                                    onclick: .LoadMore
+                                    style: "h-8 w-auto border border-border px-4 rounded-md bg-card text-xs font-medium text-foreground hover:bg-accent cursor-pointer"
+                                    text "加载更多" { style: "text-xs" }
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom Status Bar
+                    row {
+                        style: "w-full items-center justify-between px-6 py-2 border-t border-border bg-card/50 text-xs text-muted-foreground"
+                        text `${.store.active_count} 个任务下载中` { style: "text-xs text-muted-foreground tabular-nums" }
+                        text .store.total_speed_label { style: "text-xs text-muted-foreground tabular-nums" }
+                    }
+                }
+
+                // 3. Right Task Detail Panel
+                col {
+                    style: "w-80 shrink-0 border-l border-border bg-card/40 p-5 gap-4"
+                    text "任务详情" { style: "text-base font-bold text-foreground" }
+
+                    if .store.has_selection {
+                        col {
+                            style: "w-full gap-4"
+                            row {
+                                style: "items-center gap-2.5"
+                                span {
+                                    style: "w-9 h-9 rounded-lg bg-primary/15 text-primary flex items-center justify-center shrink-0"
+                                    icon (name: "file", size: 18) {}
+                                }
+                                text .store.sel_file_name { style: "text-sm font-semibold text-foreground break-all" }
+                            }
+
+                            FpDownloadProgress(
+                                state: .store.sel_state,
+                                progress_pct: .store.sel_progress_pct,
+                                indeterminate: .store.sel_indeterminate,
+                                bytes_label: .store.sel_size_label,
+                                speed_label: .store.sel_speed_label
+                            )
+
+                            col {
+                                style: "w-full gap-2 pt-2 border-t border-border text-xs"
+                                row {
+                                    style: "w-full justify-between gap-2"
+                                    text "来源应用" { style: "text-xs text-muted-foreground" }
+                                    text .store.sel_source_app_name { style: "text-xs font-medium text-foreground" }
+                                }
+                                row {
+                                    style: "w-full justify-between gap-2"
+                                    text "下载站点" { style: "text-xs text-muted-foreground" }
+                                    text .store.sel_host_domain { style: "text-xs text-foreground truncate" }
+                                }
+                                row {
+                                    style: "w-full justify-between gap-2"
+                                    text "保存位置" { style: "text-xs text-muted-foreground" }
+                                    text .store.sel_save_dir { style: "text-xs text-foreground truncate" }
+                                }
+                                row {
+                                    style: "w-full justify-between gap-2"
+                                    text "剩余时间" { style: "text-xs text-muted-foreground" }
+                                    text .store.sel_eta_label { style: "text-xs text-foreground tabular-nums" }
+                                }
+                            }
+
+                            if .store.sel_error_code != "" {
+                                col {
+                                    style: "w-full p-2.5 rounded-lg bg-destructive/10 border border-destructive/30 gap-1"
+                                    text `错误: ${.store.sel_error_code}` { style: "text-xs font-semibold text-destructive" }
+                                    text .store.sel_error_message { style: "text-xs text-destructive break-all" }
+                                }
+                            }
+
+                            row {
+                                style: "w-full flex-wrap gap-2 pt-2"
+                                if .store.sel_can_pause {
+                                    button {
+                                        onclick: .RunDetailAction("pause")
+                                        style: "h-8 w-auto border border-primary/40 px-3 rounded-md bg-background text-primary text-xs font-medium hover:bg-primary/10 cursor-pointer"
+                                        text "暂停" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.sel_can_resume {
+                                    button {
+                                        onclick: .RunDetailAction("resume")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 cursor-pointer"
+                                        text "继续" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.sel_can_retry {
+                                    button {
+                                        onclick: .RunDetailAction("retry")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 cursor-pointer"
+                                        text "重试" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.sel_can_cancel {
+                                    button {
+                                        onclick: .RunDetailAction("cancel")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-foreground text-xs font-medium hover:bg-accent cursor-pointer"
+                                        text "取消" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.sel_can_open_dir {
+                                    button {
+                                        onclick: .RunDetailAction("open_dir")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-foreground text-xs font-medium hover:bg-accent cursor-pointer"
+                                        text "打开目录" { style: "text-xs" }
+                                    }
+                                }
+                            }
+
+                            if .store.action_notice != "" {
+                                text .store.action_notice { style: "text-xs text-muted-foreground break-all" }
+                            }
+                        }
+                    } else {
+                        text "选择一个任务以查看详情" { style: "text-sm text-muted-foreground" }
+                    }
+                }
+            }
+        }
+    }
+
+    on {
+        .Init -> { store.Init() }
+        .Tick -> { store.Refresh() }
+        .SelectApp(aid) -> { store.SelectApp(aid) }
+        .SelectStatus(tab) -> { store.SelectStatus(tab) }
+        .SearchInput(q) -> { store.SetSearch(q) }
+        .LoadMore -> { store.LoadMore() }
+        .SelectTask(tid) -> { store.SelectTask(tid) }
+        .ListAction(payload) -> { store.RunAction(payload) }
+        .RetryConnect -> { store.RetryConnect() }
+        .OpenNewDialog -> { store.OpenNewDialog() }
+        .CloseNewDialog -> { store.CloseNewDialog() }
+        .EditNewUrl(v) -> { store.EditNewUrl(v) }
+        .EditNewFilename(v) -> { store.EditNewFilename(v) }
+        .SubmitNew -> { store.SubmitNew() }
+        .RunDetailAction(act) -> { store.RunAction(act) }
+    }
+}

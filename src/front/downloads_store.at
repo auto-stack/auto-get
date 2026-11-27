@@ -1,0 +1,782 @@
+// downloads_store.at — State store for Standalone Download Center.
+use back.api: dc_health, dc_snapshot, dc_submit, dc_action, dc_open_dir
+use components.fp_download_list: FpTaskView
+
+type SourceNavItem {
+    app_id str
+    label str
+    icon_name str
+    total_count int
+    active_count int
+}
+
+fn to_obj(raw str) {
+    let probe str = "" + raw
+    if probe == "[object Object]" {
+        return raw
+    }
+    var s str = raw
+    try {
+        let v = json.parse(raw)
+        let txt str = "" + v
+        if txt != "[object Object]" && (txt.substr(0, 1) == "{" || txt.substr(0, 1) == "[") {
+            s = txt
+        } else {
+            return v
+        }
+    } catch { }
+    return json.parse(s)
+}
+
+fn app_display_name(app_id str) str {
+    if app_id == "all" {
+        return "全部应用"
+    }
+    if app_id == "auto-get" {
+        return "AutoGet"
+    }
+    if app_id == "explorer" {
+        return "Explorer"
+    }
+    if app_id == "reader" {
+        return "Reader"
+    }
+    if app_id == "autoscape" {
+        return "AutoScape"
+    }
+    if app_id == "verify-host" {
+        return "验证宿主"
+    }
+    if app_id == "" {
+        return "未知应用"
+    }
+    return app_id
+}
+
+fn app_icon_name(app_id str) str {
+    if app_id == "all" {
+        return "layout-grid"
+    }
+    if app_id == "auto-get" {
+        return "download"
+    }
+    if app_id == "explorer" {
+        return "folder"
+    }
+    if app_id == "reader" {
+        return "book-open"
+    }
+    if app_id == "autoscape" {
+        return "compass"
+    }
+    return "box"
+}
+
+fn state_label_of(st str) str {
+    if st == "queued" {
+        return "排队中"
+    }
+    if st == "resolving" || st == "running" || st == "verifying" {
+        return "下载中"
+    }
+    if st == "paused" {
+        return "已暂停"
+    }
+    if st == "completed" {
+        return "已完成"
+    }
+    if st == "failed" {
+        return "失败"
+    }
+    if st == "canceled" {
+        return "已取消"
+    }
+    return st
+}
+
+fn format_bytes(b int) str {
+    if b < 1024 {
+        return `${b} B`
+    }
+    if b < 1048576 {
+        let kb int = b / 1024
+        return `${kb} KB`
+    }
+    if b < 1073741824 {
+        let mb int = b / 1048576
+        return `${mb} MB`
+    }
+    let gb int = b / 1073741824
+    return `${gb} GB`
+}
+
+fn format_speed(bps int) str {
+    if bps <= 0 {
+        return ""
+    }
+    if bps < 1024 {
+        return `${bps} B/s`
+    }
+    if bps < 1048576 {
+        let kbs int = bps / 1024
+        return `${kbs} KB/s`
+    }
+    let mbs int = bps / 1048576
+    return `${mbs} MB/s`
+}
+
+fn format_eta(rem_bytes int, bps int) str {
+    if rem_bytes <= 0 || bps <= 0 {
+        return "未知"
+    }
+    let secs int = rem_bytes / bps
+    if secs < 60 {
+        return `约 ${secs} 秒`
+    }
+    let mins int = secs / 60
+    return `约 ${mins} 分钟`
+}
+
+fn path_basename(p str) str {
+    if p == "" {
+        return "未知文件"
+    }
+    var i int = p.len() - 1
+    while i >= 0 {
+        let c str = p.substr(i, 1)
+        if c == "/" || c == "\\" {
+            return p.substr(i + 1, p.len() - i - 1)
+        }
+        i = i - 1
+    }
+    return p
+}
+
+fn path_parent(p str) str {
+    if p == "" {
+        return "—"
+    }
+    var i int = p.len() - 1
+    while i >= 0 {
+        let c str = p.substr(i, 1)
+        if c == "/" || c == "\\" {
+            return p.substr(0, i)
+        }
+        i = i - 1
+    }
+    return "—"
+}
+
+fn str_find(s str, sub str) int {
+    let n int = s.len()
+    let m int = sub.len()
+    if m == 0 {
+        return 0
+    }
+    var i int = 0
+    while i + m <= n {
+        if s.substr(i, m) == sub {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn url_host(u str) str {
+    var rest str = u
+    var p int = str_find(rest, "://")
+    if p >= 0 {
+        rest = rest.substr(p + 3, rest.len() - p - 3)
+    }
+    var s int = str_find(rest, "/")
+    if s >= 0 {
+        rest = rest.substr(0, s)
+    }
+    if rest == "" {
+        return "—"
+    }
+    return rest
+}
+
+store DownloadsStore {
+    model {
+        var active_app str = "all"
+        var status_tab str = "all"
+        var search_query str = ""
+        var cursor int = 0
+        var next_cursor int = 0
+        var limit int = 50
+        var view_epoch int = 1
+        var tick_count int = 0
+
+        var sources []SourceNavItem = []
+        var tasks []FpTaskView = []
+        var selected_id str = ""
+
+        var has_selection bool = false
+        var sel_file_name str = ""
+        var sel_source_app_name str = ""
+        var sel_host_domain str = ""
+        var sel_save_dir str = ""
+        var sel_state str = ""
+        var sel_state_label str = ""
+        var sel_progress_pct int = 0
+        var sel_indeterminate bool = false
+        var sel_size_label str = ""
+        var sel_speed_label str = ""
+        var sel_eta_label str = "未知"
+        var sel_error_code str = ""
+        var sel_error_message str = ""
+        var sel_can_pause bool = false
+        var sel_can_resume bool = false
+        var sel_can_cancel bool = false
+        var sel_can_retry bool = false
+        var sel_can_open_dir bool = false
+
+        var active_count int = 0
+        var total_speed_label str = "0 B/s"
+
+        var loading bool = false
+        var connected bool = true
+        var error_msg str = ""
+        var action_notice str = ""
+
+        var new_dialog_open bool = false
+        var new_url str = ""
+        var new_filename str = ""
+        var new_request_id str = ""
+        var new_error str = ""
+        var req_seq int = 1
+
+        // Previous snapshot bytes for speed/ETA estimation
+        var prev_ids []str = []
+        var prev_bytes []int = []
+        var prev_ticks []int = []
+    }
+
+    on {
+        .Init -> {
+            .loading = true
+            var healthy bool = false
+            try {
+                let h_doc = to_obj(dc_health())
+                if h_doc.status == "ok" && h_doc.interface == "downloads.fpack/1" {
+                    healthy = true
+                }
+            } catch { }
+            if !healthy {
+                .connected = false
+                .error_msg = "下载服务不可用或接口版本不匹配，请检查服务后重试"
+                .loading = false
+            } else {
+                .connected = true
+                .error_msg = ""
+                let epoch int = .view_epoch
+                var raw str = ""
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+                .ApplySnapshot(raw, epoch, false)
+            }
+        }
+
+        .Refresh -> {
+            if .connected {
+                .tick_count = .tick_count + 1
+                let epoch int = .view_epoch
+                var raw str = ""
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+                .ApplySnapshot(raw, epoch, false)
+            }
+        }
+
+        .RetryConnect -> {
+            .loading = true
+            .error_msg = ""
+            var healthy bool = false
+            try {
+                let h_doc = to_obj(dc_health())
+                if h_doc.status == "ok" && h_doc.interface == "downloads.fpack/1" {
+                    healthy = true
+                }
+            } catch { }
+            if !healthy {
+                .connected = false
+                .error_msg = "下载服务不可用或接口版本不匹配，请检查服务后重试"
+                .loading = false
+            } else {
+                .connected = true
+                let epoch int = .view_epoch
+                var raw str = ""
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+                .ApplySnapshot(raw, epoch, false)
+            }
+        }
+
+        .SelectApp(app_id) -> {
+            .active_app = app_id
+            .cursor = 0
+            .next_cursor = 0
+            .view_epoch = .view_epoch + 1
+            .loading = true
+            let epoch int = .view_epoch
+            var raw str = ""
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+            .ApplySnapshot(raw, epoch, false)
+        }
+
+        .SelectStatus(tab) -> {
+            .status_tab = tab
+            .cursor = 0
+            .next_cursor = 0
+            .view_epoch = .view_epoch + 1
+            .loading = true
+            let epoch int = .view_epoch
+            var raw str = ""
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+            .ApplySnapshot(raw, epoch, false)
+        }
+
+        .SetSearch(q) -> {
+            .search_query = q
+            .cursor = 0
+            .next_cursor = 0
+            .view_epoch = .view_epoch + 1
+            let epoch int = .view_epoch
+            var raw str = ""
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+            .ApplySnapshot(raw, epoch, false)
+        }
+
+        .LoadMore -> {
+            if .next_cursor > 0 {
+                let epoch int = .view_epoch
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, .next_cursor, .limit)
+                .ApplySnapshot(raw, epoch, true)
+            }
+        }
+
+        .SelectTask(tid) -> {
+            .selected_id = tid
+            .SyncSelection()
+        }
+
+        .OpenNewDialog -> {
+            .new_dialog_open = true
+            .new_error = ""
+            if .new_request_id == "" {
+                .req_seq = .req_seq + 1
+                .new_request_id = `dc-req-${.req_seq}`
+            }
+        }
+
+        .CloseNewDialog -> {
+            .new_dialog_open = false
+            .new_error = ""
+        }
+
+        .EditNewUrl(v) -> {
+            .new_url = v
+        }
+
+        .EditNewFilename(v) -> {
+            .new_filename = v
+        }
+
+        .SubmitNew -> {
+            if .new_request_id == "" {
+                .req_seq = .req_seq + 1
+                .new_request_id = `dc-req-${.req_seq}`
+            }
+            let res_raw = dc_submit(.new_request_id, .new_url, .new_filename)
+            var ok bool = false
+            var err_txt str = "创建下载失败"
+            var new_tid str = ""
+            try {
+                let doc = to_obj(res_raw)
+                if doc.ok == true {
+                    ok = true
+                    try { new_tid = "" + doc.task.task_id } catch { }
+                } else {
+                    try { err_txt = "" + doc.message } catch { }
+                }
+            } catch { }
+            if ok {
+                .new_dialog_open = false
+                .new_url = ""
+                .new_filename = ""
+                .new_request_id = ""
+                .new_error = ""
+                if new_tid != "" {
+                    .selected_id = new_tid
+                }
+                let epoch int = .view_epoch
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit)
+                .ApplySnapshot(raw, epoch, false)
+            } else {
+                // Keep new_request_id so retrying the same creation intent is idempotent.
+                .new_error = err_txt
+            }
+        }
+
+        .RunAction(payload) -> {
+            var act str = payload
+            var tid str = .selected_id
+            let colon int = str_find(payload, ":")
+            if colon >= 0 {
+                act = payload.substr(0, colon)
+                tid = payload.substr(colon + 1, payload.len() - colon - 1)
+            }
+            if tid != "" {
+                if act == "open_dir" {
+                    let res_raw = dc_open_dir(tid)
+                    try {
+                        let d = to_obj(res_raw)
+                        if d.ok == true {
+                            .action_notice = `已定位目录: ${d.path}`
+                        } else {
+                            .action_notice = `打开目录失败: ${d.message}`
+                        }
+                    } catch { }
+                } else {
+                    let res_raw = dc_action(tid, act)
+                    var ok bool = false
+                    try {
+                        let d = to_obj(res_raw)
+                        if d.ok == true {
+                            ok = true
+                        } else {
+                            .action_notice = `操作失败: ${d.message}`
+                        }
+                    } catch { }
+                    if ok {
+                        .action_notice = ""
+                        let epoch int = .view_epoch
+                        let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit)
+                        .ApplySnapshot(raw, epoch, false)
+                    }
+                }
+            }
+        }
+
+        .ApplySnapshot(raw, epoch, append) -> {
+            .loading = false
+            // Drop late response if user already switched view/filters.
+            if epoch != .view_epoch {
+                return
+            }
+            if raw == "" {
+                .connected = false
+                .error_msg = "下载服务未响应"
+                return
+            }
+            var doc_ok bool = false
+            var src_ok bool = false
+            var list_ok bool = false
+            var doc = json.parse("{}")
+            try {
+                doc = to_obj(raw)
+                if doc.ok == true {
+                    doc_ok = true
+                }
+            } catch { }
+            if !doc_ok {
+                .connected = false
+                .error_msg = "无法连接到下载服务"
+                return
+            }
+            try {
+                if doc.sources_raw.ok == true {
+                    src_ok = true
+                }
+            } catch { }
+            try {
+                if doc.list_raw.ok == true {
+                    list_ok = true
+                }
+            } catch { }
+            if !src_ok || !list_ok {
+                .connected = false
+                .error_msg = "下载服务暂时不可用，请点击重新连接"
+                return
+            }
+            .connected = true
+            .error_msg = ""
+
+            // Build source app nav list: always "all" + "auto-get" + other apps from /api/sources.
+            var total_all int = 0
+            var active_all int = 0
+            var autoget_total int = 0
+            var autoget_active int = 0
+            var other_nav []SourceNavItem = []
+            try {
+                for s in doc.sources_raw.sources {
+                    let aid str = "" + s.source_app_id
+                    let tc int = s.total_count
+                    let ac int = s.active_count
+                    total_all = total_all + tc
+                    active_all = active_all + ac
+                    if aid == "auto-get" {
+                        autoget_total = tc
+                        autoget_active = ac
+                    } else {
+                        other_nav.push(SourceNavItem {
+                            app_id: aid,
+                            label: app_display_name(aid),
+                            icon_name: app_icon_name(aid),
+                            total_count: tc,
+                            active_count: ac,
+                        })
+                    }
+                }
+            } catch { }
+
+            var nav []SourceNavItem = []
+            nav.push(SourceNavItem {
+                app_id: "all",
+                label: "全部应用",
+                icon_name: "layout-grid",
+                total_count: total_all,
+                active_count: active_all,
+            })
+            nav.push(SourceNavItem {
+                app_id: "auto-get",
+                label: "AutoGet",
+                icon_name: "download",
+                total_count: autoget_total,
+                active_count: autoget_active,
+            })
+            for item in other_nav {
+                nav.push(item)
+            }
+            .sources = nav
+            .active_count = active_all
+
+            // Build tasks list, preserving existing tasks on append and guarding stale versions.
+            var next_tasks []FpTaskView = []
+            if append {
+                for existing in .tasks {
+                    next_tasks.push(existing)
+                }
+            }
+
+            var total_bps int = 0
+            var new_prev_ids []str = []
+            var new_prev_bytes []int = []
+            var new_prev_ticks []int = []
+
+            try {
+                for t in doc.list_raw.tasks {
+                    let tid str = "" + t.task_id
+                    let st str = "" + t.state
+                    let bw int = t.bytes_written
+                    var tb int = -1
+                    var has_total bool = false
+                    try {
+                        if t.total_bytes != null {
+                            tb = t.total_bytes
+                            if tb > 0 {
+                                has_total = true
+                            }
+                        }
+                    } catch { }
+                    let ver int = t.version
+
+                    // Stale version guard: if same task_id already in current list with higher version, keep newer.
+                    var use_existing bool = false
+                    var existing_idx int = -1
+                    var k int = 0
+                    while k < .tasks.len() {
+                        if .tasks[k].task_id == tid {
+                            existing_idx = k
+                            if .tasks[k].version > ver {
+                                use_existing = true
+                            }
+                        }
+                        k = k + 1
+                    }
+
+                    if use_existing && existing_idx >= 0 {
+                        next_tasks.push(.tasks[existing_idx])
+                    } else {
+                        let target str = "" + t.managed_target
+                        let sref str = "" + t.source_ref
+                        let sapp str = "" + t.source_app_id
+                        var ecode str = ""
+                        var emsg str = ""
+                        try {
+                            if t.error_code != null {
+                                ecode = "" + t.error_code
+                            }
+                        } catch { }
+                        try {
+                            if t.error_message != null {
+                                emsg = "" + t.error_message
+                            }
+                        } catch { }
+
+                        var pct int = 0
+                        var indet bool = false
+                        var size_lbl str = format_bytes(bw)
+                        if st == "completed" {
+                            pct = 100
+                            if has_total {
+                                size_lbl = format_bytes(tb)
+                            }
+                        } else {
+                            if has_total {
+                                pct = (bw * 100) / tb
+                                if pct > 100 {
+                                    pct = 100
+                                }
+                                size_lbl = `${format_bytes(bw)} / ${format_bytes(tb)}`
+                            } else {
+                                if st == "running" || st == "resolving" || st == "verifying" {
+                                    indet = true
+                                }
+                            }
+                        }
+
+                        var bps int = 0
+                        if st == "running" {
+                            var pi int = 0
+                            while pi < .prev_ids.len() {
+                                if .prev_ids[pi] == tid {
+                                    let dt int = .tick_count - .prev_ticks[pi]
+                                    if dt > 0 && bw >= .prev_bytes[pi] {
+                                        bps = (bw - .prev_bytes[pi]) / dt
+                                    }
+                                }
+                                pi = pi + 1
+                            }
+                            total_bps = total_bps + bps
+                        }
+                        new_prev_ids.push(tid)
+                        new_prev_bytes.push(bw)
+                        new_prev_ticks.push(.tick_count)
+
+                        let spd_lbl str = format_speed(bps)
+                        var eta_lbl str = "未知"
+                        if st == "running" && has_total && bps > 0 {
+                            eta_lbl = format_eta(tb - bw, bps)
+                        }
+
+                        let can_p bool = st == "queued" || st == "resolving" || st == "running"
+                        let can_r bool = st == "paused"
+                        let can_c bool = st == "queued" || st == "resolving" || st == "running" || st == "verifying" || st == "paused"
+                        let can_rt bool = st == "failed" || st == "canceled"
+                        let can_od bool = st == "completed"
+
+                        var p_act str = ""
+                        var p_lbl str = ""
+                        if can_p {
+                            p_act = "pause"
+                            p_lbl = "暂停"
+                        } else {
+                            if can_r {
+                                p_act = "resume"
+                                p_lbl = "继续"
+                            } else {
+                                if can_od {
+                                    p_act = "open_dir"
+                                    p_lbl = "打开目录"
+                                } else {
+                                    if can_rt {
+                                        p_act = "retry"
+                                        p_lbl = "重试"
+                                    }
+                                }
+                            }
+                        }
+
+                        var act_pay str = ""
+                        if p_act != "" {
+                            act_pay = `${p_act}:${tid}`
+                        }
+
+                        next_tasks.push(FpTaskView {
+                            task_id: tid,
+                            file_name: path_basename(target),
+                            source_app_id: sapp,
+                            source_app_name: app_display_name(sapp),
+                            host_domain: url_host(sref),
+                            save_dir: path_parent(target),
+                            managed_target: target,
+                            state: st,
+                            state_label: state_label_of(st),
+                            bytes_written: bw,
+                            total_bytes: tb,
+                            progress_pct: pct,
+                            indeterminate: indet,
+                            size_label: size_lbl,
+                            speed_label: spd_lbl,
+                            eta_label: eta_lbl,
+                            version: ver,
+                            error_code: ecode,
+                            error_message: emsg,
+                            can_pause: can_p,
+                            can_resume: can_r,
+                            can_cancel: can_c,
+                            can_retry: can_rt,
+                            can_open_dir: can_od,
+                            primary_action: p_act,
+                            primary_label: p_lbl,
+                            action_payload: act_pay,
+                        })
+                    }
+                }
+            } catch { }
+
+            .prev_ids = new_prev_ids
+            .prev_bytes = new_prev_bytes
+            .prev_ticks = new_prev_ticks
+
+            var nc int = 0
+            try {
+                if doc.list_raw.next_cursor != null {
+                    nc = doc.list_raw.next_cursor
+                }
+            } catch { }
+            .next_cursor = nc
+            .tasks = next_tasks
+
+            let total_spd str = format_speed(total_bps)
+            if total_spd == "" {
+                .total_speed_label = "0 B/s"
+            } else {
+                .total_speed_label = total_spd
+            }
+
+            if .selected_id == "" && .tasks.len() > 0 {
+                .selected_id = .tasks[0].task_id
+            }
+            .SyncSelection()
+        }
+
+        .SyncSelection -> {
+            .has_selection = false
+            for t in .tasks {
+                if t.task_id == .selected_id {
+                    .has_selection = true
+                    .sel_file_name = t.file_name
+                    .sel_source_app_name = t.source_app_name
+                    .sel_host_domain = t.host_domain
+                    .sel_save_dir = t.save_dir
+                    .sel_state = t.state
+                    .sel_state_label = t.state_label
+                    .sel_progress_pct = t.progress_pct
+                    .sel_indeterminate = t.indeterminate
+                    .sel_size_label = t.size_label
+                    .sel_speed_label = t.speed_label
+                    .sel_eta_label = t.eta_label
+                    .sel_error_code = t.error_code
+                    .sel_error_message = t.error_message
+                    .sel_can_pause = t.can_pause
+                    .sel_can_resume = t.can_resume
+                    .sel_can_cancel = t.can_cancel
+                    .sel_can_retry = t.can_retry
+                    .sel_can_open_dir = t.can_open_dir
+                }
+            }
+        }
+    }
+}

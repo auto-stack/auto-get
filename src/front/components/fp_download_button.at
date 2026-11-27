@@ -1,0 +1,14 @@
+// fp_download_button.at — Compact action button for submitting a download.
+widget FpDownloadButton(label: str, disabled: bool, on_submit: msg) {
+    msg { Submit }
+
+    view {
+        button {
+            onclick: .Submit
+            disabled: .disabled
+            style: "h-8 w-auto border-0 inline-flex items-center gap-1.5 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium shadow-sm hover:bg-primary/90 disabled:opacity-50 transition-colors cursor-pointer"
+            icon (name: "download", size: 13) {}
+            text .label { style: "text-xs font-medium" }
+        }
+    }
+}

@@ -1,0 +1,58 @@
+// verify-host/src/back/api.at — Independent host API surface (delegates to proxy.at).
+
+pub type FpTaskView = {
+    task_id: str,
+    file_name: str,
+    source_app_id: str,
+    source_app_name: str,
+    host_domain: str,
+    save_dir: str,
+    managed_target: str,
+    state: str,
+    state_label: str,
+    bytes_written: int,
+    total_bytes: int,
+    progress_pct: int,
+    indeterminate: bool,
+    size_label: str,
+    speed_label: str,
+    eta_label: str,
+    version: int,
+    error_code: str,
+    error_message: str,
+    can_pause: bool,
+    can_resume: bool,
+    can_cancel: bool,
+    can_retry: bool,
+    can_open_dir: bool,
+    primary_action: str,
+    primary_label: str,
+    action_payload: str,
+}
+
+use db
+
+#[api(method = "GET", path = "/api/vh/health")]
+pub fn vh_health() str {
+    return db.vh_health()
+}
+
+#[api(method = "POST", path = "/api/vh/list")]
+pub fn vh_list(cursor int, limit int) str {
+    return db.vh_list(cursor, limit)
+}
+
+#[api(method = "POST", path = "/api/vh/submit")]
+pub fn vh_submit(request_id str, url str, filename str) str {
+    return db.vh_submit(request_id, url, filename)
+}
+
+#[api(method = "POST", path = "/api/vh/action")]
+pub fn vh_action(task_id str, action str) str {
+    return db.vh_action(task_id, action)
+}
+
+#[api(method = "POST", path = "/api/vh/open_dir")]
+pub fn vh_open_dir(task_id str) str {
+    return db.vh_open_dir(task_id)
+}

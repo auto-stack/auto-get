@@ -1,0 +1,58 @@
+// src/back/api.at — Standalone Download Center API surface (delegates to proxy.at).
+
+pub type FpTaskView = {
+    task_id: str,
+    file_name: str,
+    source_app_id: str,
+    source_app_name: str,
+    host_domain: str,
+    save_dir: str,
+    managed_target: str,
+    state: str,
+    state_label: str,
+    bytes_written: int,
+    total_bytes: int,
+    progress_pct: int,
+    indeterminate: bool,
+    size_label: str,
+    speed_label: str,
+    eta_label: str,
+    version: int,
+    error_code: str,
+    error_message: str,
+    can_pause: bool,
+    can_resume: bool,
+    can_cancel: bool,
+    can_retry: bool,
+    can_open_dir: bool,
+    primary_action: str,
+    primary_label: str,
+    action_payload: str,
+}
+
+use db
+
+#[api(method = "GET", path = "/api/dc/health")]
+pub fn dc_health() str {
+    return db.dc_health()
+}
+
+#[api(method = "POST", path = "/api/dc/snapshot")]
+pub fn dc_snapshot(source_app_id str, status_tab str, query str, cursor int, limit int) str {
+    return db.dc_snapshot(source_app_id, status_tab, query, cursor, limit)
+}
+
+#[api(method = "POST", path = "/api/dc/submit")]
+pub fn dc_submit(request_id str, url str, filename str) str {
+    return db.dc_submit(request_id, url, filename)
+}
+
+#[api(method = "POST", path = "/api/dc/action")]
+pub fn dc_action(task_id str, action str) str {
+    return db.dc_action(task_id, action)
+}
+
+#[api(method = "POST", path = "/api/dc/open_dir")]
+pub fn dc_open_dir(task_id str) str {
+    return db.dc_open_dir(task_id)
+}

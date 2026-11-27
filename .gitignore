@@ -1,2 +1,16 @@
 /target/
 __pycache__/
+/gen/
+/.auto/
+/.am/
+/dist/
+/rust-workspace/
+/node_modules/
+/verify-host/gen/
+/verify-host/.auto/
+/verify-host/.am/
+/verify-host/dist/
+/verify-host/rust-workspace/
+/verify-host/deps/
+/verify-host/node_modules/
+/verify-host/target/

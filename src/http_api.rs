@@ -157,7 +157,7 @@ async fn handle_connection(
     }
     let body = &buf[header_end..buf.len().min(header_end + content_length)];
 
-    if method == "GET" && path == "/api/health" {
+    if (method == "GET" || method == "POST") && path == "/api/health" {
         write_json(
             &mut stream,
             200,

@@ -1,0 +1,9 @@
+// downloadsfp —— Downloads FeaturePack build-time UI package.
+// Consumed locally by AutoGet (`use components.*`) and by external hosts
+// (`dep downloadsfp { path: "<auto-get>/src/front/components" }`).
+name: "downloadsfp"
+version: "0.1.0"
+scene: "ui"
+render: "vue"
+title: "Downloads FeaturePack"
+title_zh: "下载特性包"

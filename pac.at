@@ -1,0 +1,14 @@
+name: "auto-get"
+version: "0.1.0"
+description: "AutoGet Download Center"
+scene: "ui"
+render: "vue"
+api: "rust"
+icon: "download"
+title: "AutoGet"
+title_zh: "下载中心"
+accent: "indigo"
+theme: "light"
+desktop: "true"
+front_port: 17830
+back_port: 17831

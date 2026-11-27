@@ -1,0 +1,4 @@
+name: "fpack"
+version: "0.1.0"
+namespace: "downloads"
+description: "PLAN-003 Downloads FeaturePack embeddable components (FpDownloadButton, FpDownloadProgress, FpDownloadList)"

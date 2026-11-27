@@ -1,0 +1,17 @@
+name: "downloads-verify-host"
+version: "0.1.0"
+description: "Independent FeaturePack verification host for AutoGet"
+scene: "ui"
+render: "vue"
+api: "rust"
+icon: "folder"
+title: "Downloads Verify Host"
+title_zh: "下载验证宿主"
+accent: "indigo"
+theme: "light"
+front_port: 17832
+back_port: 17833
+
+dep downloadsfp {
+    path: "../src/front/components"
+}
