@@ -18,14 +18,18 @@ AutoGet（`auto-get`）是 [AutoOS](../auto-os/README.md) 的下载产品。首�
 ```powershell
 cargo build --locked
 python tests/test_cli.py target/debug/auto-get.exe
+python tests/test_service.py target/debug/downloads-service.exe
+python tests/test_dual_track.py
 ```
 
 ## 文档
 
 - [HTTP CLI 规范](docs/specs/http-cli.md)
 - [后台下载服务规范](docs/specs/downloads-service.md)
+- [独立下载中心与 FeaturePack 规范](docs/specs/download-center-and-featurepack.md)
 - [产品架构](docs/design/auto-get-download-architecture.md)
 - [产品路线](docs/roadmap.md)
 - [PLAN-001 · HTTP CLI 首版](docs/plans/archived/001-http-cli.md)
 - [PLAN-002 · HTTP 后台队列服务与断点续传](docs/plans/archived/002-http-queue-service.md)
+- [PLAN-003 · AutoGet 下载中心与紧凑 FeaturePack](docs/plans/archived/003-download-center-featurepack.md)
 - [AutoOS 原计划迁移记录](../auto-os/docs/plans/archive/081-auto-get.md)

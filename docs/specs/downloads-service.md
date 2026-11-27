@@ -1,6 +1,6 @@
 # AutoGet 后台下载服务规范（downloads-service）
 
-Status: v0.1 baseline; delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (implementation commit `f024aee695859b05331782b4a58e42e7d90d45c6`, AutoLang `a2r-std` baseline `8a61741ae6bea798a92121b63bdbf790eaf76a64`).
+Status: v0.2 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`).
 
 ## 1. 定位与运行模式
 
@@ -30,12 +30,14 @@ Status: v0.1 baseline; delivered by [PLAN-002](../plans/archived/002-http-queue-
 
 ## 4. HTTP API、幂等与 Policy 鉴权
 
-- `GET /api/health`：返回 HTTP 200 与 `{"status":"ok","interface":"downloads.fpack/1"}`。
+- `GET /api/health`（同时兼容 `POST /api/health`）：返回 HTTP 200 与 `{"status":"ok","interface":"downloads.fpack/1"}`。
 - 任务端点（`POST` JSON 信封，必含 `interface_version == "downloads.fpack/1"` 与 `cred`）：
-  - `/api/submit`：按 `(owner_principal, request_id)` 幂等；同键同参返回原任务（`created: false`），同键异参返回 `409 conflict`。
-  - `/api/get`、`/api/list`（`cursor` + `limit` 稳定分页，可选 `state` 过滤）、`/api/pause`、`/api/resume`、`/api/cancel`、`/api/retry`、`/api/receipt`。
-- 接口版本门：非 `downloads.fpack/1` 返回 `400 unsupported_version`，无状态写入。
-- Policy 鉴权：每次请求实时读取 policy 文件，根据 `cred` 解析 `owner_principal`、`source_app_id`、`operations` 与 `dir_scopes`。拒绝未授权凭据、未授权操作、跨 `owner_principal` 访问，以及父目录不在 `dir_scopes` 内的目标路径（`403 permission_denied`）。
+  - `/api/submit`：按 `(owner_principal, request_id)` 幂等；同键同参返回原任务（`created: false`），同键异参返回 `409 conflict`。忽略客户端自报的 `source_app_id` 或 `scope`，始终以 policy 解析的 `principal`、`source_app_id` 与 `dir_scopes` 为准。
+  - `/api/get`、`/api/pause`、`/api/resume`、`/api/cancel`、`/api/retry`、`/api/receipt`：默认仅允许任务所属 `owner_principal` 调用；仅当凭据在 policy 中显式声明 `global_operations` 且包含对应操作名时，方允许跨 `owner_principal` 读取或控制（且 `receipt` 始终返回任务原属主体的最新回执，不转移所有权）。
+  - `/api/list`：支持可选 `scope`（`"owner"` 缺省 | `"global"`，后者要求 `global_operations` 含 `"list"`）、`state` / `states`（多状态数组）、`source_app_id` 与大小写不敏感关键词 `query`（匹配 `managed_target`、`source_ref`、`source_app_id`、`task_id`）。全部过滤在授权范围之后、稳定 `cursor` + `limit` 分页之前执行；不带扩展字段时保持 v1 既有行为。
+  - `/api/sources`：要求凭据具备 `"sources"` 或 `"list"` 操作授权；在授权任务全集（不受当前页或状态筛选限制）按 `source_app_id` 聚合 `total_count`、`active_count`、`queued_count`、`paused_count`、`completed_count`、`failed_count`、`canceled_count`；`scope: "global"` 要求 `global_operations` 含 `"list"` 或 `"sources"`。
+- 接口版本门：非 `downloads.fpack/1` 返回 `400 unsupported_version`，无状态写入；非法 `scope` 或未知状态名返回 `400 invalid_request`。
+- Policy 鉴权：每次请求实时读取 policy 文件，根据 `cred` 解析 `owner_principal`、`source_app_id`、`operations`、`global_operations`（缺省空）与 `dir_scopes`。拒绝未授权凭据、未授权操作、未授权 `global` 访问，以及父目录不在 `dir_scopes` 内的目标路径（`403 permission_denied`）；`global_operations` 绝不扩大 `submit` 的 `dir_scopes`。
 
 ## 5. 重启恢复
 
