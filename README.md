@@ -22,7 +22,8 @@ python tests/test_cli.py target/debug/auto-get.exe
 
 ## 文档
 
+- [HTTP CLI 规范](docs/specs/http-cli.md)
 - [产品架构](docs/design/auto-get-download-architecture.md)
 - [产品路线](docs/roadmap.md)
-- [PLAN-001 · HTTP CLI 首版](docs/plans/001-http-cli.md)
+- [PLAN-001 · HTTP CLI 首版](docs/plans/archived/001-http-cli.md)
 - [AutoOS 原计划迁移记录](../auto-os/docs/plans/archive/081-auto-get.md)

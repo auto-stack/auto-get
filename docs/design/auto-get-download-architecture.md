@@ -2,7 +2,7 @@
 
 AutoGet（`auto-get`）提供 AutoOS 的下载能力，桌面入口名为「下载 / Downloads」。首版把普通文件当作字节流。产品目标包括多个下载任务并行、同一文件的多连接分片、断点续传、浏览器发现与交接，以及 BitTorrent 和 HLS/DASH 点播。
 
-首版实现见 [PLAN-001](../plans/001-http-cli.md)。后续各里程碑及验收见[产品路线](../roadmap.md)。本文由 [AutoOS PLAN-081](../../../auto-os/docs/plans/archive/081-auto-get.md) r2 的产品设计与调研迁入。
+首版实现见 [PLAN-001](../plans/archived/001-http-cli.md) 与 [HTTP CLI 规范](../specs/http-cli.md)。后续各里程碑及验收见[产品路线](../roadmap.md)。本文由 [AutoOS PLAN-081](../../../auto-os/docs/plans/archive/081-auto-get.md) r2 的产品设计与调研迁入。
 
 ## 所有权与模块
 
@@ -18,7 +18,7 @@ AutoGet（`auto-get`）提供 AutoOS 的下载能力，桌面入口名为「下�
 
 ## CLI 首版
 
-Rust 通过 `transfer_download` 与 `transfer_wait_typed` 复用 AutoLang 文件传输核心。AutoGet 解析 HTTP(S) URL，从收据判断完整 HTTP 200，在目标父目录暂存并执行不覆盖发布。普通文件下载可独立运行。Cargo 依赖真实兄弟检出，Windows 验证使用 Python 标准库回环夹具。输入、退出码和发布边界见 [PLAN-001](../plans/001-http-cli.md)。[AutoLang HTTP 传输](../../../auto-lang/docs/specs/stdlib/design/http-file-transfer.md)
+Rust 通过 `transfer_download` 与 `transfer_wait_typed` 复用 AutoLang 文件传输核心。AutoGet 解析 HTTP(S) URL，从收据判断完整 HTTP 200，在目标父目录暂存并执行不覆盖发布。普通文件下载可独立运行。Cargo 依赖真实兄弟检出，Windows 验证使用 Python 标准库回环夹具。输入、退出码和发布边界见 [HTTP CLI 规范](../specs/http-cli.md) 与 [PLAN-001](../plans/archived/001-http-cli.md)。[AutoLang HTTP 传输](../../../auto-lang/docs/specs/stdlib/design/http-file-transfer.md)
 
 ## 系统服务、队列与续传
 
