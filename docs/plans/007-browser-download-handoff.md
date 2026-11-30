@@ -137,7 +137,7 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - owner_stage: work。依赖 T-01、T-02 合同冻结。由各 owner 在自己计划中交付原生 WebView2 入口、确认与回退、可信通道与 OS 签发；本计划核对对应版本及门槛。
   - 进行中（2026-12-01）：各仓计划号与工作树——AutoScape [PLAN-015](../../../auto-scape/docs/plans/015-browser-download-handoff.md)（`D:/autostack/.wt/scape-015/auto-scape`，分支 `codex/plan-015-dev`）、AutoOS [PLAN-083](../../../auto-os/docs/plans/083-autoscape-autosget-handoff-consumer.md)（`D:/autostack/.wt/os-083/auto-os`，分支 `codex/plan-083-dev`，提交 `c5016b8`：manifest 登记、`auto-scape` 主体签发、规范表）、AutoUI PLAN-135（`D:/autostack/.wt/ui-135/auto-ui`，分支 `plan-135-dev`，提交 `b6b5879f`：原生子进程按 App 注册 ID 解析 daemon 配置，单测 1/1）。AutoScape 的实现提交为 `1780a29`、`57039ed`、`3de7715`（规范），工作记录在其计划 §8–§9。三仓改动均已由独立上下文复审（只读）后合入并归档：
     - AutoScape PLAN-015：复审一轮 `needs_fix`（无阻塞，应修 7 条：回环地址校验可用用户信息绕过、ID 可由时钟推导、恢复在 UI 线程做 HTTP、关闭时可能按错提示框、接受路径测试排序不足、解析阶段未补确认/放弃、缺分支测试），修复提交 `16b7f49`（变基后）后复核 `pass`；`main` 快进至 `b1bac88`，计划归档。最终证据：单元 8/8（0.03s）、集成 5/5（36.40s；6.70 / 5.23 / 5.37 / 5.35 / 5.46s）、受影响既有套件 5/5。未覆盖分支清单见其归档计划 §9。
-    - AutoUI PLAN-135：复审 `pass`（无阻塞；目录名启动的缺口记为已知限制）；变基到 `de91ee4a` 后 `master` 快进至 `895fa2b4`，计划归档；变基后重跑单测见下。
+    - AutoUI PLAN-135：复审 `pass`（无阻塞；目录名启动的缺口记为已知限制）；变基到 `de91ee4a` 后 `master` 快进至 `895fa2b4`，计划归档；变基后重跑 `scoped_daemon_resolves_for_a_named_consumer_only` 1/1（0.01s，冷构建 4m02s）。
     - AutoOS PLAN-083：复审提出的三条应修（凭据数量与目录范围表述、`$ScapeRoot` 规范化、注明 AutoUI 依赖）随 `8401b09` 处理；`main` 快进至 `77e3fd3`，计划归档。组合 gitlink pin 留 T-07。
   - 发现：AutoUI 桌面的原生子进程启动路径（`session.rs::ensure_manifest_daemon`）解析 daemon 配置时不带消费 App 身份；对声明了 `consumer_credentials` 的 daemon 这会判为 Invalid，原生进程拿不到地址与凭据。AutoUI PLAN-135 让该路径以 App 注册 ID 解析。
   - 联合验证（2026-12-01，无桌面输入，锁屏桌面）：真实 `auto-scape.exe`（AutoScape `1780a29`）连接真实 `downloads-service.exe`（AutoGet `b2c64c1`），环境变量按桌面宿主的投递合同设置，源站独立记录传输。脚本 `D:/autostack/plan-artifacts/plan-007/t03/joint.py`，三种路径：
@@ -214,6 +214,8 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 | AutoUI `scoped_daemon_resolves_for_a_named_consumer_only` | 无身份失败；`auto-scape` 得到地址与凭据；未声明 App 无凭据 | dev | 0.01 | Pass |
 
 - `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 4 | from: executing | to: executing | status: executing | outcome: waiting | worktree: D:/autostack/auto-get | commit: 67e48fb | next: user`
+
+- `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 5 | from: executing | to: executing | status: executing | outcome: waiting | worktree: D:/autostack/auto-get | commit: 94e4d22 | next: user（解锁工作站）`
 
 ## 10. 待澄清事项
 
