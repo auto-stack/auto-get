@@ -37,4 +37,5 @@ python tests/test_dual_track.py
 - [PLAN-002 · HTTP 后台队列服务与断点续传](docs/plans/archived/002-http-queue-service.md)
 - [PLAN-003 · AutoGet 下载中心与紧凑 FeaturePack](docs/plans/archived/003-download-center-featurepack.md)
 - [PLAN-004 · AutoGet 桌面托管与发布件](docs/plans/archived/004-desktop-hosting-provider.md)
+- [PLAN-006 · HTTP 单文件并行分片与整文件校验](docs/plans/archived/006-http-single-file-parallel-ranges.md)
 - [AutoOS 原计划迁移记录](../auto-os/docs/plans/archive/081-auto-get.md)

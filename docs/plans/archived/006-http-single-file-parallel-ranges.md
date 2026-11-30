@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-006
-status: executing
+status: archived
+completion_kind: delivered
 feature_name: AutoGet HTTP 单文件并行分片与整文件校验
 author: [Codex]
 created_at: 2026-11-30
 updated_at: 2026-11-30
 plan_revision: 1
-current_step: 6
+current_step: 8
 total_steps: 8
 depends_on: [PLAN-002, PLAN-003, PLAN-004]
 supersedes_spec_components: [docs/specs/downloads-service.md, docs/specs/download-center-and-featurepack.md]
@@ -39,11 +40,11 @@ touched_goals: []
 
 ## 4. 需求分析与背景调查
 
-- AutoGet 主干基线 `6b804430d828f708cf2efb2ca26c3eeec3a9c105`。[服务规范 v0.3](../specs/downloads-service.md) 的默认活动任务上限为全局 4、每 HTTP origin 2，单任务一条连接。[下载产品架构](../design/auto-get-download-architecture.md) 已约定用强 ETag、合法 206 和受限并发做分片。
-- [engine.rs](../../src/engine.rs) 的 `run_resumable_download` 使用一个 `ResumeInput`、一个 `.part` 与 `TransferControl`，已有严格范围解析和硬链接不覆盖发布。传输限制为 1 GiB、单次 10 分钟、空闲 60 秒。
-- [service.rs](../../src/service.rs) 的 `schedule_pending` 与 `run_task` 管任务槽和版本化进度。`submit` 的幂等指纹来自 URL 和受管目标。`retry` 当前清理单连接暂存并重下。分片的可恢复网络故障需要按故障类别保留其已持久区间。
-- [store.rs](../../src/store.rs) 的 `TaskStore::recover_on_startup` 面向单个暂存路径。现行恢复在部分路径上按目标文件长度补记完成。新分片任务和带预期校验值的任务必须凭发布证据补记，避免把同长度的外来文件当作自己的成品。
-- [http_api.rs](../../src/http_api.rs)、[下载中心代理](../../src/back/api.at) 和[下载中心表单](../../src/front/app.at) 已有提交入口。Windows 桌面组合和权限回归以已归档的 [OS-082](../../../auto-os/docs/plans/archive/082-auto-get-explorer-desktop-integration.md) 为参照。
+- AutoGet 主干基线 `6b804430d828f708cf2efb2ca26c3eeec3a9c105`。[服务规范 v0.3](../../specs/downloads-service.md) 的默认活动任务上限为全局 4、每 HTTP origin 2，单任务一条连接。[下载产品架构](../../design/auto-get-download-architecture.md) 已约定用强 ETag、合法 206 和受限并发做分片。
+- [engine.rs](../../../src/engine.rs) 的 `run_resumable_download` 使用一个 `ResumeInput`、一个 `.part` 与 `TransferControl`，已有严格范围解析和硬链接不覆盖发布。传输限制为 1 GiB、单次 10 分钟、空闲 60 秒。
+- [service.rs](../../../src/service.rs) 的 `schedule_pending` 与 `run_task` 管任务槽和版本化进度。`submit` 的幂等指纹来自 URL 和受管目标。`retry` 当前清理单连接暂存并重下。分片的可恢复网络故障需要按故障类别保留其已持久区间。
+- [store.rs](../../../src/store.rs) 的 `TaskStore::recover_on_startup` 面向单个暂存路径。现行恢复在部分路径上按目标文件长度补记完成。新分片任务和带预期校验值的任务必须凭发布证据补记，避免把同长度的外来文件当作自己的成品。
+- [http_api.rs](../../../src/http_api.rs)、[下载中心代理](../../../src/back/api.at) 和[下载中心表单](../../../src/front/app.at) 已有提交入口。Windows 桌面组合和权限回归以已归档的 [OS-082](../../../auto-os/docs/plans/archive/082-auto-get-explorer-desktop-integration.md) 为参照。
 - 用户于 2026-11-30 确认单任务自动分片、并行下载、分片级续传和可选整文件 CRC 校验，并要求建立 PLAN-006。本轮授权建立执行计划与登记编号。
 
 ## 5. 详细设计
@@ -74,7 +75,7 @@ touched_goals: []
 
 ## 6. 测试设计
 
-以下用例尚未执行。先单独准备 `cargo build --locked` 、Rust 测试执行件（`cargo test --locked --no-run`）与 UI/代理生成件。日常测试体使用已构建的 Windows dev 二进制，总计时分别记录准备和执行，每个新增测试用例控制在 10 秒内。服务用例扩展 [test_service.py](../../tests/test_service.py)，双轨沿 [test_dual_track.py](../../tests/test_dual_track.py) 使用预构建输入。小夹具通过内部参数降低分片门槛，并单独断言生产默认值。工作、复审、合入分别验证其所属任务。
+以下用例尚未执行。先单独准备 `cargo build --locked` 、Rust 测试执行件（`cargo test --locked --no-run`）与 UI/代理生成件。日常测试体使用已构建的 Windows dev 二进制，总计时分别记录准备和执行，每个新增测试用例控制在 10 秒内。服务用例扩展 [test_service.py](../../../tests/test_service.py)，双轨沿 [test_dual_track.py](../../../tests/test_dual_track.py) 使用预构建输入。小夹具通过内部参数降低分片门槛，并单独断言生产默认值。工作、复审、合入分别验证其所属任务。
 
 | 用例 | owner_stage / AC | 入口及区分性预期 |
 |---|---|---|
@@ -104,25 +105,27 @@ touched_goals: []
 - [x] T-01 验证范围与发布可行性
   - owner_stage: work。用 `engine.rs` 既有 HTTP 传输和回环夹具，对 206、任务探测预算、同卷暂存容量及 Windows 发布身份的两个崩溃窗口做有界验证。明确缺省阈值、重试预算和可执行的测试故障点。交 AC-01–05 可执行方案。
   - 证据（2026-11-30）：本机 C: 为 NTFS。`GetFileInformationByHandle` 的卷序列号 + 文件索引在硬链接前后一致，“意图已记未链接 / 已链接未删暂存 / 已删暂存未落库”三个窗口都能区分自家成品与同长度外来文件（`publish::tests::file_identity_distinguishes_published_stage_from_foreign_file`）。范围探测定为独立 `Range: bytes=0-0`（须 206 + `bytes 0-0/<总长>` + 强 ETag + 最终 URL 未变）。缺省值：分片门槛 16 MiB、单任务 4 片、全局 16 / 每来源 8 条在途数据请求、网络重试 3 次（200 ms 起三倍退避、上限 5 s）、checkpoint 每 256 KiB；由 `segments::tests::production_defaults_match_the_service_limits` 断言。容量用 `GetDiskFreeSpaceExW`：分片需 2× 总长，不足则走单连接。测试故障点为 debug 构建专属的 `DOWNLOADS_FAULT_POINT=intent_recorded|linked|stage_removed`，release 构建不含该行为。命令 `cargo test --locked --lib publish`，回执 `D:/autostack/plan-artifacts/plan-006/t01/publish-unit.log`。
-- [ ] T-02 持久化分片与恢复
+- [x] T-02 持久化分片与恢复
   - owner_stage: work。依赖 T-01。改 `TaskStore::open` 和 `recover_on_startup`。添加可重复升级的元数据，建立 durable checkpoint 及发布意图路径。覆盖 V-02、V-05。
   - 证据：`TaskStore::open` 以可重复执行的 `ALTER TABLE` 增列（`checksum_algo/value`、`transfer_gen`、`evidence`、`publish_part/total/identity`）并建 `segments` 表；`recover_on_startup` 按“发布意图 → 分片 checkpoint → 证据 → 旧行规则”裁决。单测 `old_database_upgrades_repeatably_and_keeps_its_rows`（0.13s）、`segment_recovery_truncates_uncommitted_tails_and_redoes_short_files`（0.08s）、`publish_intent_settles_every_interrupted_window_by_identity`（0.16s）、`evidence_tasks_complete_only_with_proof`（0.08s）；服务级 V-02c、V-05。
-- [ ] T-03 实现自动分片、调度和回退
+- [x] T-03 实现自动分片、调度和回退
   - owner_stage: work。依赖 T-02。新增分片传输模块并接入 `DownloadService::run_task`、暂停、取消及重试。跑 V-01–03。
   - 证据：新增 `src/segments.rs`（区间规划、`OriginBudget` 请求预算、探测、分片工作协程、组装），`service.rs::execute` 在同一 `task_id` 上依次处理单连接续传、分片续传（先用带 `If-Range` 的探测重新自证身份）、新规划与回退；回退作废代次（`fallback` 回执、`transfer_gen` 加一）后走单连接。V-01 两例、V-02 三例、V-03 见 §9。实施中由追踪发现并修复三处缺陷：规划未把暂存根与 ETag 落库，重启后整文件重下；回退后暂存目录未清理；最后一次重试失败后仍多等一个 5 秒退避。
-- [ ] T-04 接入整文件校验与发布
+- [x] T-04 接入整文件校验与发布
   - owner_stage: work。依赖 T-02、T-03。修改 `http_api.rs`、`SubmitParams`、幂等指纹与传输发布路径。跑 V-04、V-05，核对正确与错误校验值。
   - 证据：新增 `src/publish.rs`（CRC-32 IEEE 自实现并与 `zlib.crc32` 对拍、SHA-256、文件身份、`publish_staged` 统一“校验 → 记录意图 → 硬链接”）。`/api/submit` 接受可选 `checksum`，无校验值时指纹与此前逐字节相同；`/api/health` 增 `capabilities.checksum_algorithms`；单连接引擎经 `publish_recorder` 与 `expected_checksum` 走同一路径。独立 oracle 为 Python `zlib.crc32` / `hashlib.sha256`。V-04、V-05 见 §9。
-- [ ] T-05 接入下载中心的校验值输入
+- [x] T-05 接入下载中心的校验值输入
   - owner_stage: work。依赖 T-04。改 `src/front/app.at`、`downloads_store.at` 及 `src/back/api.at`、`db.at`，通过实际 Vue、VM 前门验证 V-06。
   - 证据：新建面板增 `校验` 切换与校验值输入，详情增校验行与固定中文失败标签，`FpTaskView` 未改；代理新增五参 `POST /api/dc/submit_checked`（三参入口逐字不变；输入校验 → 读取健康能力 → 未声明则 `checksum_unsupported` 且不发提交）。顺带修正既有缺陷：`app.at` 中未被引用的 `running` 模型变量使 Vue 产物只在它变化时启动刷新定时器，界面停在首次快照；已移除并由 V-06 Vue 例验证状态同步。V-06 三例见 §9。
-- [ ] T-06 回归并提交执行证据
+- [x] T-06 回归并提交执行证据
   - owner_stage: work。依赖 T-03–05。运行 `cargo test --locked`、`python tests/test_service.py target/debug/downloads-service.exe`、`python tests/test_cli.py target/debug/auto-get.exe`，并以准备好的依赖执行 V-06。记录版本、字节 oracle、回落路径、计时和既有回归结果，交 AC-01–05。
   - 证据：见 §9 work 记录与计时表。实现提交 `da9469f`、`52751b8`、`342f9da`（`main`，基线 `6b80443`），auto-lang `3cac8069`。准备阶段产物由 `auto build`（主仓 16.7s、verify-host 24.9s）生成，用例内不触发编译。
-- [ ] T-07 实施复审
+- [x] T-07 实施复审
   - owner_stage: review。依赖 T-06。复核旧库恢复、发布窗口、远端失配及规范增量，交 AC-06。
-- [ ] T-08 合入规范并归档
+  - 证据：独立复审两轮（§9）。第一轮 `needs_fix`（F1–F10，规范 5 句不实），修复提交 `71673ea`；第二轮在 `71673ea` 上重放反例后 `pass`，F1–F7 闭环，AC-01–AC-05 通过。
+- [x] T-08 合入规范并归档
   - owner_stage: merge。依赖 T-07。归档并更新对应路线图链接，交 AC-07。
+  - 证据：规范 SD-01（`downloads-service.md` v0.4）与 SD-02（`download-center-and-featurepack.md` v0.3）随 `b699a45`、`71673ea` 落在 `main`；本提交按第二轮复审的 N1/N2 改正两句措辞、把计划移入 `docs/plans/archived/` 并更新路线图链接；合入提交上重跑冒烟（见 §9 merge 记录）。未改动已复审的代码。
 
 ## 9. 复审记录
 
@@ -180,6 +183,8 @@ touched_goals: []
 | F6 | `checksum` 形状严格 | `http_api.rs::parse_checksum` | 改为 `Value` 手工校验；V-04 增数组与带空白算法名两例 | 通过 |
 | F7 | 不做无用的摘要计算 | `assemble` | 移除组装阶段的摘要，发布前统一计算一次 | 通过 |
 
+- `stage: review | review_scope: final round 2 | reviewer_identity: 同一独立复审上下文 | plan_id: PLAN-006 | plan_revision: r1 | outcome: pass | reviewed_commit: 71673ea（父 b699a45） | rerun: 单测 22/22、CLI 12/12、服务 17/17、双轨 7/7、托管 6/6；新增用例最慢 VM 7.415s | closed: F1（执行确认：回退后明文 GET 0.02–0.04s 内到达）–F7 | open notes: N1 `recover_resumable` 分支仍读取未校验归属的 `part_path`（只读元数据，运行时被过滤，不删除）；N2 `checksum` 对象的多余成员被接受；F8–F10 | 未执行验证: F4 60 秒响应头停顿、F5 硬链接前取消（阅读确认）；release 构建不含故障点、磁盘写满映射、断电持久性、非 NTFS 卷 | evidence: D:/autostack/plan-artifacts/plan-006/review/round2/ | next: merge
+
 复跑（修复后）：单测 22/22、CLI 12/12、服务 17/17（连续三轮）、双轨 7/7、托管 6/6；新增用例最慢 VM 7.53s（机器同时有他人构建）。既有断言的两处调整均为把时序上界换成语义不变量：V-03 坏分片“不得跑完整区间”，V-04 短 206 场景“四片各至少一次、每片至多四次、全部被截断”。
 
 ## 10. 待澄清事项
@@ -187,4 +192,5 @@ touched_goals: []
 - ~~T-01 用本机 Windows 的同卷暂存、文件身份接口和故障注入夹具确认发布恢复实现。实测确认缺省分片阈值和有界网络重试参数，记录数值及理由后再推进相关实施任务。~~ 已完成，数值与理由见 §8 T-01。
 - 与计划文本的实现偏差（已写入 SD-01/SD-02，待复审确认）：① 探测是独立的 `bytes=0-0` 请求，每个新任务多一个往返；② 回退原因只在实现内部分类，不进入 `error_code` 或回执；③ 分片续传前必须用带 `If-Range` 的探测重新证明远端身份，否则已完成分片可能与新版本混用；④ 新增 `evidence` 标记区分 PLAN-006 之前创建的行，旧行保留按长度补记完成的规则；⑤ 分片暂存按 2× 总长预估峰值，空间不足时走单连接而非失败。
 - 范围外观察（未改，列为跟进）：`verify-host/src/front/app.at` 同样保留未被引用的 `running` 模型变量，其 Vue 产物同样不会周期刷新；属测试宿主，本计划只约束下载中心。
-- 本计划在独立 clone 的 `main` 上直接提交（§2、AutoOS AGENTS §2.1），尚未 push；是否推送由 merge 阶段按既有交付惯例决定。
+- 跟进项（不阻塞归档）：① N1 `recover_resumable` 分支对 `part_path` 补归属校验；② N2 是否拒绝 `checksum` 对象的多余成员（现按 SD-01 如实表述为忽略）；③ `verify-host/src/front/app.at` 的 `running` 变量；④ F8 `OriginBudget.origins` 不收缩；⑤ 仅阅读确认的 F4/F5 可在后续补可控故障点。
+- 本计划在独立 clone 的 `main` 上直接提交（§2、AutoOS AGENTS §2.1），尚未 push；推送需用户确认。
