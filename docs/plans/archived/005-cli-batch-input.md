@@ -7,7 +7,7 @@ author: [Codex]
 created_at: 2026-11-30
 updated_at: 2026-11-30
 plan_revision: 1
-current_step: 4
+current_step: 5
 total_steps: 5
 depends_on: [PLAN-001]
 supersedes_spec_components: [docs/specs/http-cli.md]
@@ -84,7 +84,7 @@ touched_goals: []
   - owner_stage: work。补 README、准备 SD-01，提交实现并记录版本和实测。AC-03。
 - [x] T-04 独立复审
   - owner_stage: review。依赖 T-03，按 AC-04 交付复审结论。
-- [ ] T-05 合入与归档
+- [x] T-05 合入与归档
   - owner_stage: merge。依赖 T-04，按 AC-05 核验、合入并归档。
 
 ## 9. 复审记录
@@ -123,7 +123,7 @@ touched_goals: []
 | 主检出 `cargo build --locked --offline --bin auto-get` | 退出 0，AutoLang `9ebc62dafbd5712ac3aafff7edad8bfe51bfac55` 的根 Cargo.toml 与 `crates/a2r-std` 对 8a61741ae 无差异，CLI SHA256 `2e16e22364341cb4313dfef8fb80f4f47a7f3708f579afb7e8b1335ee6fbca07` | 4.419 秒。等待其他 AutoUI 构建的时间未单独计时 |
 | 主检出 `python tests/test_cli.py target/debug/auto-get.exe -v --durations 0` | 12/12，现有套件；五个新增持久用例按原表顺序为 0.126、0.110、0.156、0.125、0.117 秒 | runner 1.183 秒，shell 1.410 秒 |
 
-- 归档位置 `docs/plans/archived/005-cli-batch-input.md`，交付类别 delivered。T-05 计数待清理完毕，PLAN-004 和路线图在途改动继续保留。
+- 2026-11-30 · stage merge · PLAN-005:r1 · pass · archived/cleaned。归档提交 `7516b211c98c76f31ec751f7d5e84492249f9fff`，位置 `docs/plans/archived/005-cli-batch-input.md`，交付类别 delivered，链接及规范哈希已核对。AutoGet 和 AutoLang 两个 005 工作树分别通过 `wt-guard.ps1` 后移除，已合分支 `codex/get-005-dev` 和组目录已清理。唯一暂存稿归属已核实，删除 `plan-artifacts/plan-005` 并登记关闭记录。PLAN-004 和路线图在途改动继续保留。本轮重建了主检出的 dev CLI。
 
 ## 10. 待澄清事项
 
