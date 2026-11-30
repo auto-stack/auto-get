@@ -137,8 +137,13 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - owner_stage: work。依赖 T-01、T-02 合同冻结。由各 owner 在自己计划中交付原生 WebView2 入口、确认与回退、可信通道与 OS 签发；本计划核对对应版本及门槛。
   - 进行中（2026-12-01）：各仓计划号与工作树——AutoScape [PLAN-015](../../../auto-scape/docs/plans/015-browser-download-handoff.md)（`D:/autostack/.wt/scape-015/auto-scape`，分支 `codex/plan-015-dev`）、AutoOS [PLAN-083](../../../auto-os/docs/plans/083-autoscape-autosget-handoff-consumer.md)（`D:/autostack/.wt/os-083/auto-os`，分支 `codex/plan-083-dev`，提交 `c5016b8`：manifest 登记、`auto-scape` 主体签发、规范表）、AutoUI PLAN-135（`D:/autostack/.wt/ui-135/auto-ui`，分支 `plan-135-dev`）。
   - 发现：AutoUI 桌面的原生子进程启动路径（`session.rs::ensure_manifest_daemon`）解析 daemon 配置时不带消费 App 身份；对声明了 `consumer_credentials` 的 daemon 这会判为 Invalid，原生进程拿不到地址与凭据。AutoUI PLAN-135 让该路径以 App 注册 ID 解析。
+  - 联合验证（2026-12-01，无桌面输入，锁屏桌面）：真实 `auto-scape.exe`（AutoScape `1780a29`）连接真实 `downloads-service.exe`（AutoGet `b2c64c1`），环境变量按桌面宿主的投递合同设置，源站独立记录传输。脚本 `D:/autostack/plan-artifacts/plan-007/t03/joint.py`，三种路径：
+    - 接受：记录 `seen → accepting → prepared → browser_cancelled → confirmed`；源站先见浏览器传输在 300000 字节处连接断开，再见 AutoGet 的范围探测与完整 1200000 字节；服务恰一个任务（`source_app_id=autoscape`、`request_id=handoff:<id>`、`owner_principal=auto-scape`、`completed`）；文件与源站逐字节一致。进程 4.21 s。
+    - 拒绝：记录 `seen → released → finished`；服务零任务；浏览器独自完成 1200000 字节，文件一致。进程 6.80 s。
+    - 服务未启动：记录 `seen → released → finished`；浏览器独自完成，文件一致。进程 6.39 s。
 - [ ] T-04 走通真实联合下载和定位
   - owner_stage: work。依赖 T-02、T-03。用正式 Windows 启动方式完成 V-01、V-04、V-05，核对任务 ID、来源、文件和浏览器状态。
+  - 部分证据（未完成）：见 T-03 的无桌面输入联合验证（覆盖 V-04 的任务 ID、来源与文件字节，V-01 的拒绝后浏览器完成、AutoGet 零任务）。未完成部分：经 AutoOS 桌面正式启动 AutoScape 并取得宿主投递的配置（依赖 AutoUI PLAN-135 合入后的桌面构建）、真实鼠标点击（工作站自 2026-12-01 01:05 起锁屏）、V-05 的错误服务与旧能力。
 - [ ] T-05 验证中断与重启并提交证据
   - owner_stage: work。依赖 T-02–04。复跑 V-02、V-03 和既有服务/FeaturePack 兼容，记录实际配置、进程与执行时间，交 AC-01–04。
   - 部分证据（未完成）：服务侧 V-02、V-03 与兼容回归已在 T-02 提交 `b2c64c1` 上执行（见 §9 计时表）。真实 AutoScape 的中断与重启路径待 T-03、T-04。
