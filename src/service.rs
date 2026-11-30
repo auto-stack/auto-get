@@ -1234,6 +1234,11 @@ impl DownloadService {
         self.handoff_ttl_ms = ttl_ms.max(0);
     }
 
+    /// The window `/api/health` advertises; equals the default in production.
+    pub fn handoff_ttl_ms(&self) -> i64 {
+        self.handoff_ttl_ms
+    }
+
     /// Close an intent whose confirmation window elapsed. Callers hold the
     /// store lock, so this cannot race a confirm of the same id.
     fn settle_expiry(

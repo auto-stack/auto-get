@@ -1,7 +1,6 @@
 use crate::publish::{ChecksumAlgorithm, ExpectedChecksum};
 use crate::service::{
-    DEFAULT_HANDOFF_TTL_MS, DownloadService, HandoffError, HandoffParams, ServiceError,
-    SubmitParams, HANDOFF_PROTOCOL,
+    DownloadService, HandoffError, HandoffParams, ServiceError, SubmitParams, HANDOFF_PROTOCOL,
 };
 use crate::store::TaskState;
 use serde::Deserialize;
@@ -200,7 +199,7 @@ async fn handle_connection(
                     "checksum_algorithms": CHECKSUM_ALGORITHMS,
                     "handoff": {
                         "protocol": HANDOFF_PROTOCOL,
-                        "prepare_ttl_ms": DEFAULT_HANDOFF_TTL_MS,
+                        "prepare_ttl_ms": service.handoff_ttl_ms(),
                     },
                 },
             }),

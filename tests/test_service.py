@@ -1833,6 +1833,9 @@ class HandoffTests(ServiceTestCase):
 
     def test_handoff_expired_intent_refuses_late_confirm(self):
         _, port = self.start_daemon(extra_args=("--handoff-ttl-ms", "400"))
+        _, health = self.api(port, "/api/health", method="GET")
+        # The advertised window is the one in force.
+        self.assertEqual(health["capabilities"]["handoff"]["prepare_ttl_ms"], 400)
         st, ontime = self.prepare(port, "h-ontime")
         self.assertEqual(st, 200, ontime)
         self.assertLess(
