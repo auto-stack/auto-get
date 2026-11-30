@@ -1,0 +1,155 @@
+---
+plan_id: PLAN-007
+status: executing
+feature_name: AutoGet 浏览器下载交接协议与 AutoScape 首接
+author: [Codex]
+created_at: 2026-11-30
+updated_at: 2026-11-30
+plan_revision: 1
+current_step: 2
+total_steps: 7
+depends_on: [PLAN-004, PLAN-006, "auto-os/PLAN-082"]
+supersedes_spec_components: [docs/specs/downloads-service.md, docs/specs/download-center-and-featurepack.md]
+new_spec_components: []
+touched_goals: []
+---
+
+# PLAN-007 · AutoGet 浏览器下载交接协议与 AutoScape 首接
+
+## 0. 变更摘要
+
+为普通网页文件定义从 AutoScape 到 AutoGet 的交接协议。用户在浏览器确认后，AutoGet 才接管传输。候选、交接和最终任务同源可查，拒绝或确认交接失败时仍可由浏览器下载。
+
+## 1. 目标
+
+- 首个消费者为 Windows AutoScape。网页下载事件形成候选，向用户提供「用 AutoGet 下载」和「继续浏览器下载」两条操作。候选保留来源、建议文件名和已知大小，满足条件的公开 HTTP(S) GET 可交接。
+- 同一次浏览器下载只有一个候选、最多一个 AutoGet 任务、任一时刻只由一方执行文件传输。用户分别发起的同 URL 下载保持独立。
+- AutoGet 全局窗口按 AutoScape 来源显示同一个任务，关闭浏览器后下载继续，完成文件可从现有入口定位。
+- 优先保证拒绝、超时、服务不可用和进程重启时的归属清楚。依赖登录会话、请求体、`blob:`、`data:`、媒体嗅探和浏览器扩展沿后续产品路线处理。
+
+## 2. 架构方案
+
+| 主责 | 改面 |
+|---|---|
+| AutoGet（GET-007） | 交接能力声明、持久的候选与确认协议、所有者及幂等规则、调度和任务可见性。联合验收入本计划。 |
+| AutoScape（产品 owner 后续取号） | WebView2 下载事件、用户确认界面、原下载回退、结果未知的恢复与确认记录。 |
+| AutoUI / AutoOS（框架和装配 owner） | 原生可信调用通道、服务进程身份、每 App 权限签发与组合 pin。对照 OS-082 的部署边界另行登记实际改面。 |
+
+实现和复审在各自主责仓的独立产品 clone 顺序进行。AutoGet 使用 `D:/autostack/auto-get` 的 `main`，AutoScape 使用 `D:/autostack/auto-scape` 的 `main`。框架变更按各仓计划工作树规约处理。
+
+## 3. 技术栈
+
+沿用 AutoGet Rust、Tokio、SQLite、HTTP(S) 任务服务与 `downloads.fpack/1` 的显式增量能力发现。AutoScape 使用其现有 Windows WebView2 宿主和 Auto 外壳。使用真实 WebView2、受控 HTTP 源、故障注入和预构建的 dev 产物验收。[Microsoft WebView2 下载事件文档](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2downloadstartingeventargs?view=webview2-1.0.4314.35)
+
+## 4. 需求分析与背景调查
+
+- [GET-006](archived/006-http-single-file-parallel-ranges.md) 已归档，本地 AutoGet `main` 为 `d3cc9fa6573150d543be1457acb28253de5345a4`。当前 AutoOS `4c7aea5` 仍固定 GET-004 的 `a37d90e`。联合验收重新核对已交付且远端可取的源码和发布件，避免把本地归档与桌面实际运行版本混用。
+- [服务规范](../specs/downloads-service.md) 与 [service.rs](../../src/service.rs) 的 `DownloadService::submit` 已支持主体内幂等，请求成功会直接进入调度。[store.rs](../../src/store.rs) 可追踪任务和回执，现有立即提交路径不足以表达浏览器仍持有传输的阶段。
+- AutoScape `6711d35` 在 [webview_probe.rs](../../../auto-scape/src/webview_probe.rs) 持有原生 WebView2 事件订阅，在 [browser_shell.rs](../../../auto-scape/src/browser_shell.rs) 裁决宿主事件。[AutoScape 路线图](../../../auto-scape/docs/design/strategy/ase-m0-delivery-roadmap.md) 已登记下载交接。当前浏览器以 `launch: native` 注册，`pac.at` 未声明下载服务。WebView2 官方 API 提供下载事件延迟完成与取消，实际的取消证据及释放时机由 T-01 在本仓锁定的运行时实测。
+- [OS-082](../../../auto-os/docs/plans/archive/082-auto-get-explorer-desktop-integration.md) 实证的是下载中心和 Explorer 两个受管 VM 代理。原生浏览器的凭据承载与 [OS082-DAEMON-IDENTITY](../../../auto-os/docs/plans/DEBTS.md#os-082-下载服务身份核验open) 仍需验证。仅验证健康接口版本不足以向桌面浏览器生产路径投递凭据。
+- 2026-11-30，用户确认 GET-006 已完成并要求规划下一项。本轮建立 GET-007 草案和跨仓路线指针。
+- 2026-11-30，用户以 `/goal finish plan 007` 授权整链交付：在本仓 `main` 的工作、复审、有界修复与合入。不授权改动目标、验收、兼容承诺、仓库范围或预算。
+
+## 5. 详细设计
+
+### 5.1 候选与输入边界
+
+- 从原生下载事件取得稳定事件标识，按浏览器配置与事件去重，将其映射为一次交接意图。同一用户另一次明确点击使用新标识。
+- 首版仅接纳宿主能正向确认、可用普通 HTTP(S) GET 重取的资源。浏览器会话 Cookie、Authorization、Referer、表单请求体及页面脚本变量保持在浏览器。未能确认请求方式、资源资格或重定向边界的事件继续走原浏览器下载。验收用回环源由测试环境明确授权。
+- 使用经清洗的建议文件名与 OS 签发的保存目录，服务仍执行路径校验和不覆盖发布。用户确认与服务准备均有截止时点，未在窗口内完成的交接释放浏览器原有下载流程，其迟到响应不能夺取归属。
+
+### 5.2 交接与恢复
+
+- 服务通过显式能力声明公布可用的交接协议。建议按「准备、确认、查询、放弃」定义动作，落地接口名由 T-01 固定。准备阶段验证主体与目标并持久记录，超时可回收，且在下载列表和调度中保持不可见。继续用现有 `/api/submit` 提交普通下载的客户端行为保持兼容。
+- 用户同意且原生宿主确认浏览器原传输已退出后，才提交接管。服务按 `(owner_principal, handoff_id)` 校验身份与输入，使用同一事务确认意图并创建唯一任务。查询、重放、任务进度、来源聚合和回执从同一任务结果读取。异主体访问、同键异参、过期确认及放弃后的迟到确认均具名拒绝。
+- 浏览器还拥有传输时，拒绝、取消候选、准备失败或超时均释放浏览器原下载，准备记录可丢弃。浏览器已退出且确认响应丢失时，客户端按原标识查询或幂等重放，同时显示「确认接管中」。取得明确的永久未接管结果后，用户可选择用浏览器重新下载。
+- 浏览器退出或崩溃后，从可信宿主的交接记录恢复。交接终点不明确时保持可见的待确认状态，取得归属证据后才启动或重试传输。T-01 必须观察关闭页签、浏览器进程退出和确认响应丢失，确认实际宿主能辨别的状态。T-01 若无法证明正常回退及明确取消，收窄启用路径并回到计划复核。
+
+### 5.3 受管接入与组合前置
+
+- 原生调用链承载 AutoScape 专用普通主体，任务来源为 `autoscape`，与注册 ID `auto-scape` 的映射由受管签发固定。网页和渲染进程拿不到凭据。服务对普通主体授予自己的交接、列表与任务操作，中心继续使用既有全局能力。
+- 生产启用前由 owner 补齐原生可信通道与服务进程身份验证，覆盖同接口版本的非受管实例、可信实例重启及错误通道。发现未核验实例时保持浏览器本地下载，未验证的路径不列为可交付组合。
+- AutoScape 只开放普通文件候选，AutoGet 任务列表及下载中心沿用现有视图展示真实任务。新动作由 AutoScape 产品 owner 落地；AutoOS 按实际产品交付版本更新组合 pin 和权限。
+
+### 规范增量
+
+| delta_id | 操作 | 目标 | 交付后规则 | 验收 |
+|---|---|---|---|---|
+| SD-01 | modify | `docs/specs/downloads-service.md` | 增补浏览器交接能力发现、准备和确认的生效点、主体内幂等、放弃和过期与重启恢复。 | AC-01–03 |
+| SD-02 | modify | `docs/specs/download-center-and-featurepack.md` | 确认前候选不可见，确认后沿用一个任务 ID、AutoScape 来源及既有列表/定位行为。 | AC-02、AC-04 |
+
+AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 owner 计划核定。
+
+## 6. 测试设计
+
+用例待实现与执行。服务用例复用 [test_service.py](../../tests/test_service.py) 的回环入口，原生测试复用 AutoScape 项目真实 WebView2 测试方式。构建与用例分开计时，测试只用预构建 dev 产物。故障通过可控屏障触发，新增单例控制在 10 秒内。源服务器记录实际文件请求，SQLite/HTTP 回执及真实文件字节提供独立判定。
+
+| 用例 | owner_stage / AC | 可观察结果 |
+|---|---|---|
+| V-01 | work / AC-01 | 真实网页产生普通 GET 候选，重复事件一条。拒绝、确认前服务不可用或准备超时后，WebView2 完成原下载，AutoGet 无任务、无文件传输。不可确认的 POST、会话和 blob 走浏览器路径。 |
+| V-02 | work / AC-02 | 提前准备和并发确认；准备时零传输，确认后恰一个任务。同键异参、跨主体、过期或放弃后的领用失败。重复显式点击产生独立意图。 |
+| V-03 | work / AC-03 | 分别丢失准备和确认响应，关闭页签或进程，并重启服务。核对实际下载方、状态查询、重放和回执。等待中禁止第二方开始传输，恢复后一个可见任务或具名待处理状态。 |
+| V-04 | work / AC-04 | 从真正的 Windows AutoScape 网页确认接管。AutoGet 按 AutoScape 来源查得同一 ID，关闭浏览器后完成，定位实际文件并核对字节。 |
+| V-05 | work / AC-03、AC-04 | 使用错误与未核验的服务、旧版能力、隔离主体、普通 HTTP/Explorer 任务与现有 FeaturePack。审计可信通道与公开输出，验证旧调用及原有权限边界。 |
+
+## 7. 验收标准
+
+| ID | owner_stage | 验收 |
+|---|---|---|
+| AC-01 | work | V-01 证明普通网页候选与真实原生回退，确认资格不足时原下载可继续。 |
+| AC-02 | work | V-02 证明真正的接管前无后台传输，任务创建幂等且主体归属正确。 |
+| AC-03 | work | V-03、V-05 证明结果未知和重启路径保持单一下载方，服务身份及凭据受管。 |
+| AC-04 | work | V-04、V-05 在真实生产入口验收来源、后台完成与定位，并回归兼容性。 |
+| AC-05 | review | 对照 AutoGet、AutoScape 和受管宿主的实际交付版本、故障证据及 SD-01/02 给出复审结论。 |
+| AC-06 | merge | 核验真实组合引用、发布件、规范与提交的一致性，归档。 |
+
+## 8. 执行步骤
+
+有原生 TODO 工具时，在实施前登记下列任务。T-01 是当前可执行入口，查证实际运行时和归属交接边界。
+
+- [x] T-01 验证原生下载事件和交接前置
+  - owner_stage: work。查 WebView2 的下载事件、取消/延迟释放、GET 资格和进程退出证据，给出有界试验。冻结候选标识、状态转换、截止时点、版本与失败时的回退。登记 AutoScape、AutoUI、AutoOS 的主责验收和未交付前置，交 AC-01–04。
+  - 证据（2026-11-30）：独立探针 `dlprobe`（dev 构建，绑定与 AutoScape `Cargo.lock` 相同的 `webview2-com 0.39.1` / `windows 0.62.2`），真实 Evergreen WebView2 运行时 `158.0.4370.45`，200% DPI 显示，真实鼠标输入（`SendInput`）。回环源 `run_t01.py` 独立记录每个请求、每块写入和连接断开，两侧用同一墙钟合并。源码、日志与 `summary.json` 在 `D:/autostack/plan-artifacts/plan-007/t01/`（`probe/src/main.rs`、`run_t01.py`、`run/<场景>/{report.json,server.jsonl}`、`suite.log`）。11 个场景各一次全量运行，单场景 3.3–10.1 s。
+  - 实测事实：
+    - F01 `DownloadStarting` 对 GET 链接、POST 表单、`blob:` 和不可渲染导航都会触发；有用户手势时在源站请求后 5–40 ms 到达。事件提供 URI、Content-Disposition、MIME、已知总长、建议路径和进度；**不提供请求方法、请求标识或用户手势标志**。重复事件由宿主自身去重，候选标识必须由宿主生成。
+    - F02 `add_WebResourceRequestedFilter("*")` 对同一请求先于下载事件 ≤5 ms 触发，带 `Method`、`ResourceContext=DOCUMENT` 和请求头；请求携带页面 `Cookie`、`Referer`（会话只在浏览器）。`blob:` 不产生请求。GET 资格由此正向确认。
+    - F03 **延迟（Deferral）不暂停传输**：持延迟 2.5 s 期间源站送完 1.2 MB，`BytesReceived` 到满；`Complete()` 后文件落在宿主指定路径且逐字节一致。
+    - F04 `Pause()`：状态立即变 `Interrupted/USER_PAUSED(28)`、`CanResume=true`、`BytesReceived` 停在 0，但源站仍完整送达且连接不断；`Resume()+Complete()` 后文件完整。**不是传输停止**。
+    - F05 `Cancel`（事件参数或 `DownloadOperation.Cancel`，含持延迟期间）：66–400 ms 内状态变 `Interrupted/USER_CANCELED(26)`，源站 0.2–0.4 s 后见连接中止，用户下载目录无新文件。**唯一可观测的“浏览器传输已退出”信号。**
+    - F06 不调用 `Complete()` 直接释放延迟对象也会取消下载（源站约 360 ms 后断开）。
+    - F07 `Handled=false` + `Complete()`：WebView2 原下载流程继续并完整落盘、逐字节一致（拒绝路径）。
+    - F08 持延迟期间 `controller.Close()`：源站 240 ms 后断开，但 COM 对象一直报旧的 `InProgress`，关闭后宿主看不到终态。
+    - F09 持延迟期间宿主进程退出：源站约 200 ms 后断开，该 profile 的 6 个 `msedgewebview2.exe` 在 1 s 内全部消失。浏览器侧传输随宿主进程消亡。
+    - F10 同一链接两次真实点击（间隔 400 ms）产生两个请求和两个独立事件，不得按 URL 合并。
+    - F11 脚本触发的无手势下载事件被延迟并成批到达，原生验收必须用真实输入。
+  - 冻结的交接规则：
+    - 候选标识：AutoScape 为每个事件生成 128 位随机 `handoff_id`，提示前先落本地交接记录；一次浏览器下载对应一个候选。资格：事件 URI 为 `http(s)` 且紧邻前有一条同 URI、`Method=GET` 的 `DOCUMENT` 请求；不合格事件不接管（`Handled=false`）。
+    - 候选阶段：宿主持延迟并显示确认，**此间浏览器拥有传输，AutoGet 零传输**。决定截止 30 s。接受：先 `prepare`（AutoGet 校验并持久化意图、不传输）成功后再 `Cancel`，等到 `Interrupted/USER_CANCELED`（≤2 s）才 `confirm`。浏览器在决定前已完成则候选按“浏览器已完成”处理并 `abandon`，AutoGet 不建任务。拒绝、超时、服务不可用或准备失败：`Handled=false` 释放，浏览器原下载继续。
+    - 恢复：宿主按本地记录（`prepared → browser_cancelled → confirm_sent`）续跑下一步，未知步骤先向 AutoGet 查询；间隙中双方都不传输（浏览器已随关闭或退出停止）。
+    - 协议版本 `autoscape.handoff/1`；准备意图 10 分钟内可确认、可重放，过期具名拒绝。
+  - 联合前置登记：AutoScape 侧原生入口、确认界面、回退与交接记录尚无计划号（其路线图写“后续按本仓取号”）；AutoUI/AutoOS 的原生可信通道和服务进程身份仍未交付，[OS082-DAEMON-IDENTITY](../../../auto-os/docs/plans/DEBTS.md) 仍开放。T-03 依赖这两项。
+- [x] T-02 实现 AutoGet 交接协议
+  - owner_stage: work。依赖 T-01。在 `src/http_api.rs`、`src/service.rs`、`src/store.rs` 接入持久意图、鉴权和事务式确认，覆盖相关回环及并发用例。
+  - 证据（2026-12-01）：`store.rs` 新增 `handoffs` 表与 `prepare_handoff` / `confirm_handoff` / `abandon_handoff` / `get_handoff`，任务与回执插入抽为 `insert_new_task`，`/api/submit` 行为不变；确认在同一事务内建任务并置 `confirmed`，任务 `request_id` 为 `handoff:<id>`。`service.rs` 新增 `handoff_prepare` / `handoff_confirm` / `handoff_get` / `handoff_abandon`、惰性过期和具名错误 `HandoffError`；`http_api.rs` 新增四个 `POST /api/handoff/*` 路由、健康能力 `capabilities.handoff` 和错误映射；daemon 增测试专用 `--handoff-ttl-ms`（生产默认 600000 ms，由单测断言）。操作名为 `handoff_prepare` / `handoff_confirm` / `handoff_get` / `handoff_abandon`，`global_operations` 对交接无效。
+  - 规范增量 SD-01（`downloads-service.md` v0.5）与 SD-02（`download-center-and-featurepack.md` v0.4）已写入工作树。
+  - 区分性核查：把“确认后不落状态”作为受控变异，`HandoffTests` 5 例中 3 例失败（`prepared != confirmed`、重放返回 500 UNIQUE、放弃已确认意图未报 `handoff_confirmed`），单测 `handoff_confirm_is_transactional_idempotent_and_principal_scoped` 失败；还原后全部通过。
+- [ ] T-03 接通 AutoScape 与受管身份
+  - owner_stage: work。依赖 T-01、T-02 合同冻结。由各 owner 在自己计划中交付原生 WebView2 入口、确认与回退、可信通道与 OS 签发；本计划核对对应版本及门槛。
+- [ ] T-04 走通真实联合下载和定位
+  - owner_stage: work。依赖 T-02、T-03。用正式 Windows 启动方式完成 V-01、V-04、V-05，核对任务 ID、来源、文件和浏览器状态。
+- [ ] T-05 验证中断与重启并提交证据
+  - owner_stage: work。依赖 T-02–04。复跑 V-02、V-03 和既有服务/FeaturePack 兼容，记录实际配置、进程与执行时间，交 AC-01–04。
+- [ ] T-06 复审交接及规范增量
+  - owner_stage: review。依赖 T-05。复查丢失确认、重复请求、非受管服务和真实桌面结果，交 AC-05。
+- [ ] T-07 准备组合交付并归档
+  - owner_stage: merge。依赖 T-06。核对已发布产品与系统 pin，写回规范、路线图和归档，交 AC-06。
+
+## 9. 复审记录
+
+- 2026-11-30 · stage new · PLAN-007 r1 · outcome pass · 已核对 GET-006、现有组合 pin、AutoScape 事件边界和 OS 身份债务。next work T-01。各联合前置的交付状态见 §10。
+
+## 10. 待澄清事项
+
+- T-01 先证明锁定的 WebView2 实际运行时可以正向区分可转交下载，给出浏览器原传输停止的可观测证据，以及重启不丢失用户意图的方案。
+- 原生受管通道和服务实例身份尚待 owner 交付。T-01 核实 owner 计划、版本和复现实验；生产签发及真实桌面接入等待这两项前置通过。
+- 联合验收前确认 GET-006 及新增交接版本的正式发布可获取性，记录实际采用的 AutoGet/AutoScape/AutoUI 及 AutoOS pin。
