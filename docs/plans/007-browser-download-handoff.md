@@ -231,6 +231,7 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 
 - **阻塞（2026-12-01 02:55）**：T-04 的“正式 Windows 启动方式”尚未完成，两个独立原因。
   1. 上游：桌面 CLI（auto-man `auto run --desktop`）与桌面宿主（auto-os `os-desktop`）从当前各仓主干都构建不出来——auto-man 锁文件与 auto-ui 主干不一致且其代码对现有 ace 板块编不过；auto-ui 默认特性下 `ase_gallery` 引用仅 `ace-bridge` 可见的模块；auto-os 工作区不含 iced 补丁。解除条件：auto-man / auto-ui / auto-os 的 owner 让标准桌面入口可从主干构建（或提供可用的桌面预构建件），之后按 `scripts/desktop.ps1` 以组合树为 OS 根启动。
+  - 2026-12-01 用户决定：**把 auto-man 加入本目标授权范围，由本目标修复**标准桌面入口的构建问题（按 auto-man 仓流程立项）。
   2. 环境：工作站自动锁屏，真实鼠标输入间歇不可用。解除条件：验收期间保持解锁（调长自动锁屏时间）。
   已取得的替代证据：正式构建的 AutoScape exe + 真实鼠标点击 + 真实服务的接受与拒绝两条路径（见 T-04）。仍缺：经桌面启动器启动 AutoScape 并取得宿主投递配置的实证、下载中心按 AutoScape 来源显示同一任务、真实点击下的服务不可达与错版监听者。
 
