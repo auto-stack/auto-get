@@ -135,7 +135,7 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - 区分性核查：把“确认后不落状态”作为受控变异，`HandoffTests` 5 例中 3 例失败（`prepared != confirmed`、重放返回 500 UNIQUE、放弃已确认意图未报 `handoff_confirmed`），单测 `handoff_confirm_is_transactional_idempotent_and_principal_scoped` 失败；还原后全部通过。
 - [ ] T-03 接通 AutoScape 与受管身份
   - owner_stage: work。依赖 T-01、T-02 合同冻结。由各 owner 在自己计划中交付原生 WebView2 入口、确认与回退、可信通道与 OS 签发；本计划核对对应版本及门槛。
-  - 进行中（2026-12-01）：各仓计划号与工作树——AutoScape [PLAN-015](../../../auto-scape/docs/plans/015-browser-download-handoff.md)（`D:/autostack/.wt/scape-015/auto-scape`，分支 `codex/plan-015-dev`）、AutoOS [PLAN-083](../../../auto-os/docs/plans/083-autoscape-autosget-handoff-consumer.md)（`D:/autostack/.wt/os-083/auto-os`，分支 `codex/plan-083-dev`，提交 `c5016b8`：manifest 登记、`auto-scape` 主体签发、规范表）、AutoUI PLAN-135（`D:/autostack/.wt/ui-135/auto-ui`，分支 `plan-135-dev`）。
+  - 进行中（2026-12-01）：各仓计划号与工作树——AutoScape [PLAN-015](../../../auto-scape/docs/plans/015-browser-download-handoff.md)（`D:/autostack/.wt/scape-015/auto-scape`，分支 `codex/plan-015-dev`）、AutoOS [PLAN-083](../../../auto-os/docs/plans/083-autoscape-autosget-handoff-consumer.md)（`D:/autostack/.wt/os-083/auto-os`，分支 `codex/plan-083-dev`，提交 `c5016b8`：manifest 登记、`auto-scape` 主体签发、规范表）、AutoUI PLAN-135（`D:/autostack/.wt/ui-135/auto-ui`，分支 `plan-135-dev`，提交 `b6b5879f`：原生子进程按 App 注册 ID 解析 daemon 配置，单测 1/1）。AutoScape 的实现提交为 `1780a29`、`57039ed`、`3de7715`（规范），工作记录在其计划 §8–§9。三仓的改动都在各自开发分支上，尚未经各仓复审与合入。
   - 发现：AutoUI 桌面的原生子进程启动路径（`session.rs::ensure_manifest_daemon`）解析 daemon 配置时不带消费 App 身份；对声明了 `consumer_credentials` 的 daemon 这会判为 Invalid，原生进程拿不到地址与凭据。AutoUI PLAN-135 让该路径以 App 注册 ID 解析。
   - 联合验证（2026-12-01，无桌面输入，锁屏桌面）：真实 `auto-scape.exe`（AutoScape `1780a29`）连接真实 `downloads-service.exe`（AutoGet `b2c64c1`），环境变量按桌面宿主的投递合同设置，源站独立记录传输。脚本 `D:/autostack/plan-artifacts/plan-007/t03/joint.py`，三种路径：
     - 接受：记录 `seen → accepting → prepared → browser_cancelled → confirmed`；源站先见浏览器传输在 300000 字节处连接断开，再见 AutoGet 的范围探测与完整 1200000 字节；服务恰一个任务（`source_app_id=autoscape`、`request_id=handoff:<id>`、`owner_principal=auto-scape`、`completed`）；文件与源站逐字节一致。进程 4.21 s。
@@ -190,6 +190,26 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 
 - `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 3 | from: executing | to: executing | status: executing | outcome: pass | worktree: D:/autostack/auto-get | commit: 5934d93 | next: work`
 
+- `stage: work | plan_id: PLAN-007 | plan_revision: r1 | outcome: waiting | worktree_path: D:/autostack/auto-get（另见 AutoScape `.wt/scape-015`、AutoUI `.wt/ui-135`、AutoOS `.wt/os-083`） | branch: main | base_commit: d3cc9fa | code_commit: b2c64c1（AutoGet）；1780a29 / 57039ed / 3de7715（AutoScape，codex/plan-015-dev）；b6b5879f（AutoUI，plan-135-dev）；c5016b8（AutoOS，codex/plan-083-dev） | dependency_revisions: auto-lang=a79b74f15（只读）；WebView2 运行时 158.0.4370.45 | task_ids: T-03（实现已交付，待各仓合入）、T-04（部分）、T-05（部分） | evidence: §8 T-03 的无桌面输入联合验证与重启恢复验证；日志在 D:/autostack/plan-artifacts/plan-007/t03/ | blockers: 工作站锁屏，真实输入与桌面正式启动无法执行 | next_responsible_role: user`
+
+| Test module / actual scope（2026-12-01，T-03） | Result | Preparation/build | Tests | Total wall time |
+|---|---|---|---|---|
+| AutoScape `cargo test --locked --offline --lib download_handoff` | 6/6 | dev 增量 | 0.03s | 4.9s |
+| AutoScape `--test autoscape_download_handoff`（真实进程、回环源站与桩服务） | 4/4 | 复用 dev 产物，`--prep-only` 预构建 provider | 22.38s | 29.8s（含编译） |
+| AutoScape 既有 `autoscape_webview_new_tab` / `autoscape_plan010_omnibox_and_tabs` | 2/2、3/3 | 复用 | 10.03s、11.91s | 28.7s |
+| AutoUI `--lib scoped_daemon_resolves_for_a_named_consumer_only` | 1/1 | C: 盘冷构建 5m15s | 0.01s | 5m15s |
+| 联合 `t03/joint.py`（accept / decline / service_down，真实服务） | 三路径符合预期 | 复用两边 dev 产物 | 4.80s / 6.80s / 6.39s | — |
+| 联合 `t03/recover_joint.py`（stopped / unknown，真实服务） | 两路径符合预期 | 复用 | 5.53s / 4.25s | — |
+
+| New case ID（AutoScape PLAN-015） | 行为与判定 | Profile | Actual elapsed seconds | Result / <=10s gate |
+|---|---|---|---|---|
+| `p015_v01_decline_keeps_the_browser_download` | 拒绝后 `seen → released → finished`，桩服务零调用，源站完整送达，文件字节一致 | dev | 6.75 | Pass |
+| `p015_v02_accept_cancels_the_browser_then_confirms` | `seen → accepting → prepared → browser_cancelled → confirmed`，先 prepare 后 confirm，源站连接被切断且字节不足，交接目录无浏览器文件 | dev | 4.18 | Pass |
+| `p015_v03_post_download_is_skipped_and_stays_with_the_browser` | POST 只记 `skipped → finished`，桩服务零调用，浏览器完成 | dev | 5.43 | Pass |
+| `p015_v04_unavailable_service_releases_the_browser_download` | 服务 5xx 时接受也释放，`released → finished` | dev | 5.91 | Pass |
+| `p015_v05_*`（六例单测） | 文件名清洗、GET 资格、交接记录最新步、未受管即关闭、重启恢复两种分支、具名拒绝与未知结果的区分 | dev | 各 <0.1 | Pass |
+| AutoUI `scoped_daemon_resolves_for_a_named_consumer_only` | 无身份失败；`auto-scape` 得到地址与凭据；未声明 App 无凭据 | dev | 0.01 | Pass |
+
 ## 10. 待澄清事项
 
 - T-01 先证明锁定的 WebView2 实际运行时可以正向区分可转交下载，给出浏览器原传输停止的可观测证据，以及重启不丢失用户意图的方案。
@@ -200,6 +220,6 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - 解除条件（任选其一，需用户决定）：
     1. 扩展本目标授权，由同一目标在 AutoScape（原生入口、确认界面、回退与交接记录）、AutoUI/AutoOS（可信通道、进程身份、主体签发与组合 pin）各自立项并交付，然后回到 T-03；
     2. 由各仓 owner 分别交付上述三项，交付后以同一目标 `/goal finish plan 007` 继续 T-03。
-- **等待（2026-12-01 01:05 起）**：工作站处于锁屏，真实鼠标注入无法生效。T-04 的正式桌面启动与真实点击验收（V-01、V-04、V-05）需要桌面保持解锁。已完成的替代证据见 T-03（无桌面输入的真实服务联合验证）。另有两条修正：拒绝路径不再用 `Handled=false`（实测 WebView2 自身流程不采用宿主路径，文件会落到用户默认下载目录），改为宿主保持接管并完成延迟，由浏览器继续写入交接目录；下载目标路径须按平台分隔符拼写。
+- **等待（2026-12-01 01:05 起）**：工作站处于锁屏，真实鼠标注入无法生效。解除条件：解锁工作站并保持到联合验收结束，然后以 `/goal finish plan 007` 继续 T-04。T-04 的正式桌面启动与真实点击验收（V-01、V-04、V-05）需要桌面保持解锁。已完成的替代证据见 T-03（无桌面输入的真实服务联合验证）。另有两条修正：拒绝路径不再用 `Handled=false`（实测 WebView2 自身流程不采用宿主路径，文件会落到用户默认下载目录），改为宿主保持接管并完成延迟，由浏览器继续写入交接目录；下载目标路径须按平台分隔符拼写。
 - 环境：2026-12-01 01:40 D: 盘写满（681 GB，100%），导致一次 AutoUI 测试构建失败；已删除本目标在 `.wt/ui-135` 的构建产物（8.3 GB），`D:/autostack/.wt/scape-015/auto-scape/target`（7.7 GB）仍保留供联合验证复跑，归档时清理。
   - 交付 AutoScape 侧时须遵循 §8 T-01 的冻结规则：`Cancel` 后等到 `Interrupted/USER_CANCELED` 再 `confirm`；延迟对象必须存活到决定作出；无手势的脚本下载不能作为验收输入。
