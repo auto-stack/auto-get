@@ -1,6 +1,7 @@
 use download_core::hosting::{self, HostedConfig};
 use download_core::http_api::serve;
 use download_core::policy::PolicyLoader;
+use download_core::segments::TransferLimits;
 use download_core::service::DownloadService;
 use download_core::store::{InstanceLock, TaskStore};
 use std::env;
@@ -17,6 +18,7 @@ struct Config {
     max_global: usize,
     max_per_origin: usize,
     port_file: Option<PathBuf>,
+    limits: TransferLimits,
 }
 
 impl Config {
@@ -30,6 +32,7 @@ impl Config {
             max_global: 4,
             max_per_origin: 2,
             port_file: None,
+            limits: TransferLimits::default(),
         }
     }
 }
@@ -41,6 +44,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut max_global = 4usize;
     let mut max_per_origin = 2usize;
     let mut port_file = None;
+    let mut limits = TransferLimits::default();
 
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -71,6 +75,31 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                     args.next().ok_or("--port-file requires a path")?,
                 ));
             }
+            "--segment-threshold" => {
+                let raw = args
+                    .next()
+                    .ok_or("--segment-threshold requires a number of bytes")?;
+                limits.segment_threshold =
+                    raw.parse().map_err(|_| "invalid --segment-threshold")?;
+            }
+            "--max-segments" => {
+                let raw = args.next().ok_or("--max-segments requires a number")?;
+                limits.max_segments = raw.parse().map_err(|_| "invalid --max-segments")?;
+            }
+            "--max-requests-global" => {
+                let raw = args
+                    .next()
+                    .ok_or("--max-requests-global requires a number")?;
+                limits.max_requests_global =
+                    raw.parse().map_err(|_| "invalid --max-requests-global")?;
+            }
+            "--max-requests-origin" => {
+                let raw = args
+                    .next()
+                    .ok_or("--max-requests-origin requires a number")?;
+                limits.max_requests_origin =
+                    raw.parse().map_err(|_| "invalid --max-requests-origin")?;
+            }
             other => return Err(format!("unexpected argument: {other}")),
         }
     }
@@ -82,6 +111,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
         max_global,
         max_per_origin,
         port_file,
+        limits,
     })
 }
 
@@ -124,11 +154,12 @@ async fn main() -> ExitCode {
         }
     };
 
-    let service = match DownloadService::new(
+    let service = match DownloadService::with_limits(
         store,
         PolicyLoader::new(cfg.policy_path),
         cfg.max_global,
         cfg.max_per_origin,
+        cfg.limits,
     ) {
         Ok(s) => s,
         Err(e) => {

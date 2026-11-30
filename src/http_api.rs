@@ -1,3 +1,4 @@
+use crate::publish::{ChecksumAlgorithm, ExpectedChecksum};
 use crate::service::{DownloadService, ServiceError, SubmitParams};
 use crate::store::TaskState;
 use serde::Deserialize;
@@ -9,6 +10,24 @@ use tokio::net::{TcpListener, TcpStream};
 
 pub const INTERFACE_VERSION: &str = "downloads.fpack/1";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Whole-file checksums `/api/submit` accepts; advertised on `/api/health`.
+const CHECKSUM_ALGORITHMS: [ChecksumAlgorithm; 2] =
+    [ChecksumAlgorithm::Crc32, ChecksumAlgorithm::Sha256];
+
+#[derive(Deserialize)]
+struct ChecksumEnvelope {
+    algorithm: String,
+    value: String,
+}
+
+fn parse_checksum(
+    checksum: Option<ChecksumEnvelope>,
+) -> Result<Option<ExpectedChecksum>, ServiceError> {
+    checksum
+        .map(|checksum| ExpectedChecksum::parse(&checksum.algorithm, &checksum.value))
+        .transpose()
+        .map_err(ServiceError::InvalidRequest)
+}
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -36,6 +55,8 @@ struct Envelope {
     cursor: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    checksum: Option<ChecksumEnvelope>,
 }
 
 fn parse_scope(scope: Option<&str>) -> Result<bool, ServiceError> {
@@ -161,7 +182,11 @@ async fn handle_connection(
         write_json(
             &mut stream,
             200,
-            json!({"status": "ok", "interface": INTERFACE_VERSION}),
+            json!({
+                "status": "ok",
+                "interface": INTERFACE_VERSION,
+                "capabilities": { "checksum_algorithms": CHECKSUM_ALGORITHMS },
+            }),
         )
         .await?;
         return Ok(());
@@ -224,6 +249,10 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
 
     match op {
         "submit" => {
+            let checksum = match parse_checksum(env.checksum) {
+                Ok(checksum) => checksum,
+                Err(e) => return map_error(e),
+            };
             let (Some(request_id), Some(url), Some(target)) = (env.request_id, env.url, env.target)
             else {
                 return (
@@ -237,6 +266,7 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
                     request_id,
                     url,
                     destination: PathBuf::from(target),
+                    checksum,
                 },
             ) {
                 Ok((task, created)) => (200, json!({"ok": true, "created": created, "task": task})),

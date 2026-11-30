@@ -1,3 +1,6 @@
+use crate::publish::{
+    available_bytes, publish_staged, ExpectedChecksum, PublishError, PublishIntent, PublishOutcome,
+};
 use crate::Source;
 use reqwest::StatusCode;
 use std::fs::{self, File, OpenOptions};
@@ -17,7 +20,7 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct TransferControl {
     pause_flag: AtomicBool,
     cancel_flag: AtomicBool,
-    notify: Notify,
+    pub(crate) notify: Notify,
 }
 
 impl TransferControl {
@@ -99,6 +102,11 @@ pub struct ResumeInput<'a> {
     pub expected_offset: u64,
     pub expected_total: Option<u64>,
     pub expected_etag: Option<&'a str>,
+    /// Verified over the whole staged file before it is published.
+    pub expected_checksum: Option<&'a ExpectedChecksum>,
+    /// Sees the publish intent just before the stage is linked.
+    pub publish_recorder:
+        Option<&'a (dyn Fn(PublishIntent) -> Result<(), PublishError> + Send + Sync)>,
 }
 
 pub async fn run_resumable_download<F>(
@@ -367,6 +375,17 @@ where
         };
     }
 
+    if let Some(total) = total_bytes.filter(|total| *total > bytes_written) {
+        // The staged file still has to hold the rest of the resource.
+        if available_bytes(parent).is_some_and(|free| free < total - bytes_written) {
+            let _ = fs::remove_file(&part_path);
+            return EngineOutcome::Failed {
+                code: "insufficient_space",
+                message: "not enough free space for the remaining bytes".to_owned(),
+            };
+        }
+    }
+
     if !skip_streaming {
         let mut resp = response;
         let mut out_file = file.expect("file opened for streaming");
@@ -482,25 +501,30 @@ where
         return EngineOutcome::Canceled;
     }
 
-    match fs::hard_link(&part_path, destination) {
-        Ok(()) => {
+    let recorder = resume.publish_recorder;
+    match publish_staged(
+        destination,
+        &part_path,
+        resume.expected_checksum,
+        |intent| match recorder {
+            Some(record) => record(intent),
+            None => Ok(()),
+        },
+    ) {
+        PublishOutcome::Published { .. } => EngineOutcome::Completed {
+            bytes_written,
+            total_bytes,
+        },
+        PublishOutcome::DestinationExists => {
             let _ = fs::remove_file(&part_path);
-            EngineOutcome::Completed {
-                bytes_written,
-                total_bytes,
+            EngineOutcome::Failed {
+                code: "destination_exists",
+                message: "destination exists".to_owned(),
             }
         }
-        Err(error) => {
+        PublishOutcome::Failed((code, message)) => {
             let _ = fs::remove_file(&part_path);
-            let code = if error.kind() == io::ErrorKind::AlreadyExists {
-                "destination_exists"
-            } else {
-                "file"
-            };
-            EngineOutcome::Failed {
-                code,
-                message: error.to_string(),
-            }
+            EngineOutcome::Failed { code, message }
         }
     }
 }

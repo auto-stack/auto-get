@@ -2,6 +2,8 @@ pub mod engine;
 pub mod hosting;
 pub mod http_api;
 pub mod policy;
+pub mod publish;
+pub mod segments;
 pub mod service;
 pub mod store;
 

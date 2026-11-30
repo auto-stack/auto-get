@@ -1,3 +1,5 @@
+use crate::publish::{link_no_clobber, resolve_pending_publish, PublishOutcome};
+use crate::publish::{ExpectedChecksum, FileIdentity, PublishIntent};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
@@ -102,7 +104,40 @@ pub struct TaskRecord {
     pub error_message: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The expected whole-file checksum, when the submit supplied one.
+    pub checksum: Option<ExpectedChecksum>,
+    pub transfer_gen: i64,
+    /// Publishes of this task must leave evidence before they count as complete.
+    #[serde(skip_serializing)]
+    pub evidence: bool,
+    #[serde(skip_serializing)]
+    pub publish_intent: Option<PublishIntent>,
 }
+
+/// One planned byte range of a segmented transfer and its durable progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::len_without_is_empty)]
+pub struct SegmentRecord {
+    pub idx: usize,
+    pub gen: i64,
+    /// Inclusive byte offsets of the range within the remote resource.
+    pub start: u64,
+    pub end: u64,
+    /// Bytes flushed to disk and recorded here; the only bytes a resume trusts.
+    pub persisted: u64,
+}
+
+impl SegmentRecord {
+    pub fn len(&self) -> u64 {
+        self.end - self.start + 1
+    }
+}
+
+/// Column list shared by every task read; keep `row_to_task` in the same order.
+const TASK_COLUMNS: &str = "seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
+        source_type, source_ref, origin_key, managed_target, state, bytes_written,
+        total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at,
+        checksum_algo, checksum_value, transfer_gen, evidence, publish_part, publish_total, publish_identity";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReceiptRecord {
@@ -160,6 +195,7 @@ pub struct NewTaskInput {
     pub source_ref: String,
     pub origin_key: String,
     pub managed_target: String,
+    pub checksum: Option<ExpectedChecksum>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -231,8 +267,41 @@ impl TaskStore {
                 error_code TEXT NULL,
                 version INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS segments (
+                task_id TEXT NOT NULL,
+                gen INTEGER NOT NULL,
+                idx INTEGER NOT NULL,
+                start_byte INTEGER NOT NULL,
+                end_byte INTEGER NOT NULL,
+                persisted INTEGER NOT NULL,
+                PRIMARY KEY (task_id, idx)
             );",
         )?;
+        // Repeatable upgrade: a database from an earlier plan lacks these columns.
+        let mut present = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in names {
+                present.push(name?);
+            }
+        }
+        for (column, declaration) in [
+            ("checksum_algo", "TEXT"),
+            ("checksum_value", "TEXT"),
+            ("transfer_gen", "INTEGER NOT NULL DEFAULT 0"),
+            ("evidence", "INTEGER NOT NULL DEFAULT 0"),
+            ("publish_part", "TEXT"),
+            ("publish_total", "INTEGER"),
+            ("publish_identity", "TEXT"),
+        ] {
+            if !present.iter().any(|name| name == column) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE tasks ADD COLUMN {column} {declaration}"
+                ))?;
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -260,6 +329,27 @@ impl TaskStore {
             error_message: row.get(17)?,
             created_at: row.get(18)?,
             updated_at: row.get(19)?,
+            checksum: match row.get::<_, Option<String>>(20)? {
+                Some(algorithm) => {
+                    let value: Option<String> = row.get(21)?;
+                    value.and_then(|value| ExpectedChecksum::parse(&algorithm, &value).ok())
+                }
+                None => None,
+            },
+            transfer_gen: row.get(22)?,
+            evidence: row.get::<_, i64>(23)? != 0,
+            publish_intent: match (
+                row.get::<_, Option<String>>(24)?,
+                row.get::<_, Option<i64>>(25)?,
+                row.get::<_, Option<String>>(26)?,
+            ) {
+                (Some(stage_path), Some(total), identity) => Some(PublishIntent {
+                    stage_path: PathBuf::from(stage_path),
+                    total: total as u64,
+                    identity: identity.and_then(|raw| FileIdentity::decode(&raw)),
+                }),
+                _ => None,
+            },
         })
     }
 
@@ -267,10 +357,10 @@ impl TaskStore {
         let existing: Option<TaskRecord> = self
             .conn
             .query_row(
-                "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
-                        source_type, source_ref, origin_key, managed_target, state, bytes_written,
-                        total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
-                 FROM tasks WHERE owner_principal = ?1 AND request_id = ?2",
+                &format!(
+                    "SELECT {TASK_COLUMNS}
+                 FROM tasks WHERE owner_principal = ?1 AND request_id = ?2"
+                ),
                 params![input.owner_principal, input.request_id],
                 Self::row_to_task,
             )
@@ -291,8 +381,8 @@ impl TaskStore {
                 task_id, owner_principal, source_app_id, request_id, request_fingerprint,
                 source_type, source_ref, origin_key, managed_target, state,
                 bytes_written, total_bytes, etag, part_path, version, error_code, error_message,
-                created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', 0, NULL, NULL, NULL, 1, NULL, NULL, ?10, ?10)",
+                created_at, updated_at, checksum_algo, checksum_value, evidence
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', 0, NULL, NULL, NULL, 1, NULL, NULL, ?10, ?10, ?11, ?12, 1)",
             params![
                 task_id,
                 input.owner_principal,
@@ -303,7 +393,9 @@ impl TaskStore {
                 input.source_ref,
                 input.origin_key,
                 input.managed_target,
-                now
+                now,
+                input.checksum.as_ref().map(|c| c.algorithm.as_str()),
+                input.checksum.as_ref().map(|c| c.value.as_str()),
             ],
         )?;
         let receipt_id = random_id("rcp_");
@@ -331,10 +423,10 @@ impl TaskStore {
         let task = self
             .conn
             .query_row(
-                "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
-                        source_type, source_ref, origin_key, managed_target, state, bytes_written,
-                        total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
-                 FROM tasks WHERE task_id = ?1",
+                &format!(
+                    "SELECT {TASK_COLUMNS}
+                 FROM tasks WHERE task_id = ?1"
+                ),
                 params![task_id],
                 Self::row_to_task,
             )
@@ -424,9 +516,7 @@ impl TaskStore {
         bind_values.push(SqlValue::Integer(fetch_limit));
 
         let sql = format!(
-            "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
-                    source_type, source_ref, origin_key, managed_target, state, bytes_written,
-                    total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
+            "SELECT {TASK_COLUMNS}
              FROM tasks
              WHERE {}
              ORDER BY seq ASC
@@ -498,12 +588,10 @@ impl TaskStore {
     }
 
     pub fn list_queued(&self) -> Result<Vec<TaskRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
-                    source_type, source_ref, origin_key, managed_target, state, bytes_written,
-                    total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
-             FROM tasks WHERE state = 'queued' ORDER BY seq ASC",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS}
+             FROM tasks WHERE state = 'queued' ORDER BY seq ASC"
+        ))?;
         let rows = stmt.query_map([], Self::row_to_task)?;
         let mut out = Vec::new();
         for row in rows {
@@ -539,7 +627,10 @@ impl TaskStore {
                  version = ?6,
                  error_code = ?7,
                  error_message = ?8,
-                 updated_at = ?9
+                 updated_at = ?9,
+                 publish_part = NULL,
+                 publish_total = NULL,
+                 publish_identity = NULL
              WHERE task_id = ?10 AND version = ?11",
             params![
                 new_state.as_str(),
@@ -677,14 +768,193 @@ impl TaskStore {
         Ok(rec)
     }
 
-    pub fn recover_on_startup(&mut self) -> Result<usize, StoreError> {
+    /// The durable plan of a segmented transfer, in range order.
+    pub fn list_segments(&self, task_id: &str) -> Result<Vec<SegmentRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
-                    source_type, source_ref, origin_key, managed_target, state, bytes_written,
-                    total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at
-             FROM tasks WHERE state IN ('queued', 'resolving', 'running', 'verifying')
-             ORDER BY seq ASC",
+            "SELECT idx, gen, start_byte, end_byte, persisted FROM segments
+             WHERE task_id = ?1 ORDER BY idx ASC",
         )?;
+        let rows = stmt.query_map(params![task_id], |row| {
+            Ok(SegmentRecord {
+                idx: row.get::<_, i64>(0)? as usize,
+                gen: row.get(1)?,
+                start: row.get::<_, i64>(2)? as u64,
+                end: row.get::<_, i64>(3)? as u64,
+                persisted: row.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Replace the plan; any earlier generation stops being resumable.
+    pub fn replace_segments(
+        &mut self,
+        task_id: &str,
+        gen: i64,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM segments WHERE task_id = ?1", params![task_id])?;
+        for (idx, (start, end)) in ranges.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO segments (task_id, gen, idx, start_byte, end_byte, persisted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                params![task_id, gen, idx as i64, *start as i64, *end as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Bind a segmented task to its staging root and remote identity so a
+    /// restart can find and re-prove its checkpoint.
+    pub fn set_segment_plan(
+        &self,
+        task_id: &str,
+        root: &str,
+        etag: &str,
+        total_bytes: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE tasks
+             SET part_path = ?2, etag = ?3, total_bytes = ?4
+             WHERE task_id = ?1",
+            params![task_id, root, etag, total_bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Record that `persisted` bytes of a segment are on disk.
+    pub fn update_segment_progress(
+        &self,
+        task_id: &str,
+        idx: usize,
+        persisted: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE segments SET persisted = ?3 WHERE task_id = ?1 AND idx = ?2",
+            params![task_id, idx as i64, persisted as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_segments(&self, task_id: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM segments WHERE task_id = ?1", params![task_id])?;
+        Ok(())
+    }
+
+    /// Persist the publish intent of the running task, before its stage is linked.
+    pub fn record_publish_intent(
+        &self,
+        task_id: &str,
+        version: i64,
+        intent: &PublishIntent,
+    ) -> Result<(), StoreError> {
+        let affected = self.conn.execute(
+            "UPDATE tasks
+             SET publish_part = ?1,
+                 publish_total = ?2,
+                 publish_identity = ?3
+             WHERE task_id = ?4 AND version = ?5 AND state IN ('running', 'verifying')",
+            params![
+                intent.stage_path.to_string_lossy(),
+                intent.total as i64,
+                intent.identity.as_ref().map(|identity| identity.encode()),
+                task_id,
+                version
+            ],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::StaleVersion);
+        }
+        Ok(())
+    }
+
+    /// Move to the next transfer generation: the previous plan is void.
+    pub fn advance_transfer_gen(
+        &mut self,
+        task_id: &str,
+        version: i64,
+        bytes_written: u64,
+    ) -> Result<TaskRecord, StoreError> {
+        let now = now_unix_ms();
+        let next_version = version + 1;
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE tasks
+             SET transfer_gen = transfer_gen + 1,
+                 version = ?1,
+                 updated_at = ?2
+             WHERE task_id = ?3 AND version = ?4",
+            params![next_version, now, task_id, version],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::StaleVersion);
+        }
+        let receipt_id = random_id("rcp_");
+        let (owner, target): (String, String) = tx.query_row(
+            "SELECT owner_principal, managed_target FROM tasks WHERE task_id = ?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.execute(
+            "INSERT INTO receipts (
+                receipt_id, task_id, owner_principal, action, state,
+                bytes_written, total_bytes, managed_target, error_code, version, created_at
+            ) VALUES (?1, ?2, ?3, 'fallback', 'running', ?4, NULL, ?5, NULL, ?6, ?7)",
+            params![
+                receipt_id,
+                task_id,
+                owner,
+                bytes_written as i64,
+                target,
+                next_version,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        self.get_task_internal(task_id)?.ok_or(StoreError::NotFound)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &mut self,
+        task: &TaskRecord,
+        state: TaskState,
+        bytes_written: u64,
+        total_bytes: Option<u64>,
+        etag: Option<&str>,
+        part_path: Option<&str>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        action: &str,
+    ) -> Result<bool, StoreError> {
+        self.transition_state(
+            &task.task_id,
+            task.version,
+            state,
+            bytes_written,
+            total_bytes,
+            etag,
+            part_path,
+            error_code,
+            error_message,
+            Some(action),
+        )?;
+        Ok(true)
+    }
+
+    pub fn recover_on_startup(&mut self) -> Result<usize, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS}
+             FROM tasks WHERE state IN ('queued', 'resolving', 'running', 'verifying')
+             ORDER BY seq ASC"
+        ))?;
         let rows = stmt.query_map([], Self::row_to_task)?;
         let mut candidates = Vec::new();
         for row in rows {
@@ -694,65 +964,27 @@ impl TaskStore {
 
         let mut recovered = 0usize;
         for task in candidates {
-            let target_path = Path::new(&task.managed_target);
-            let target_meta = fs::metadata(target_path).ok();
-            let part_exists = task
-                .part_path
-                .as_deref()
-                .is_some_and(|p| Path::new(p).exists());
-
-            if let Some(meta) = target_meta {
-                if !part_exists && task.total_bytes.is_none_or(|t| t == meta.len()) {
-                    let _ = self.transition_state(
-                        &task.task_id,
-                        task.version,
-                        TaskState::Completed,
-                        meta.len(),
-                        Some(meta.len()),
-                        task.etag.as_deref(),
-                        None,
-                        None,
-                        None,
-                        Some("recover_completed"),
-                    )?;
-                    recovered += 1;
-                    continue;
-                }
+            if self.recover_task(task)? {
+                recovered += 1;
             }
+        }
+        Ok(recovered)
+    }
 
-            if let (Some(part), Some(etag)) = (task.part_path.as_deref(), task.etag.as_deref()) {
-                if crate::engine::is_strong_etag(etag) {
-                    if let Ok(meta) = fs::metadata(part) {
-                        if meta.len() > 0 {
-                            let _ = self.transition_state(
-                                &task.task_id,
-                                task.version,
-                                TaskState::Queued,
-                                meta.len(),
-                                task.total_bytes,
-                                Some(etag),
-                                Some(part),
-                                None,
-                                None,
-                                Some("recover_resumable"),
-                            )?;
-                            recovered += 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-
+    fn recover_task(&mut self, task: TaskRecord) -> Result<bool, StoreError> {
+        use crate::publish::{file_matches, PendingPublish};
+        let target_path = Path::new(&task.managed_target);
+        let fresh = |store: &mut Self, task: &TaskRecord| -> Result<bool, StoreError> {
             if let Some(part) = task.part_path.as_deref() {
-                let _ = fs::remove_file(part);
+                crate::segments::remove_staging(Path::new(part));
             }
+            store.clear_segments(&task.task_id)?;
             if task.state != TaskState::Queued
                 || task.bytes_written != 0
                 || task.part_path.is_some()
             {
-                let _ = self.transition_state(
-                    &task.task_id,
-                    task.version,
+                return store.settle(
+                    task,
                     TaskState::Queued,
                     0,
                     None,
@@ -760,18 +992,201 @@ impl TaskStore {
                     None,
                     None,
                     None,
-                    Some("recover_requeue"),
-                )?;
-                recovered += 1;
+                    "recover_requeue",
+                );
+            }
+            Ok(false)
+        };
+        let destination_taken =
+            |store: &mut Self, task: &TaskRecord, message: &str| -> Result<bool, StoreError> {
+                if let Some(part) = task.part_path.as_deref() {
+                    crate::segments::remove_staging(Path::new(part));
+                }
+                store.settle(
+                    task,
+                    TaskState::Failed,
+                    task.bytes_written,
+                    task.total_bytes,
+                    None,
+                    None,
+                    Some("destination_exists"),
+                    Some(message),
+                    "recover_destination_exists",
+                )
+            };
+
+        // A publish that was interrupted is settled by the recorded identity.
+        if let Some(intent) = task.publish_intent.clone() {
+            let stage = intent.stage_path.clone();
+            return match resolve_pending_publish(target_path, &intent) {
+                PendingPublish::Completed { total } => self.settle(
+                    &task,
+                    TaskState::Completed,
+                    total,
+                    Some(total),
+                    task.etag.as_deref(),
+                    None,
+                    None,
+                    None,
+                    "recover_published",
+                ),
+                PendingPublish::Relink(intent) => {
+                    match link_no_clobber(target_path, &intent.stage_path, intent.total) {
+                        PublishOutcome::Published { total } => self.settle(
+                            &task,
+                            TaskState::Completed,
+                            total,
+                            Some(total),
+                            task.etag.as_deref(),
+                            None,
+                            None,
+                            None,
+                            "recover_published",
+                        ),
+                        PublishOutcome::DestinationExists => {
+                            destination_taken(self, &task, "destination exists")
+                        }
+                        PublishOutcome::Failed((code, message)) => {
+                            crate::segments::remove_staging(&stage);
+                            self.settle(
+                                &task,
+                                TaskState::Failed,
+                                task.bytes_written,
+                                task.total_bytes,
+                                None,
+                                None,
+                                Some(code),
+                                Some(&message),
+                                "recover_publish_failed",
+                            )
+                        }
+                    }
+                }
+                PendingPublish::DestinationExists => {
+                    crate::segments::remove_staging(&stage);
+                    destination_taken(self, &task, "destination exists")
+                }
+                PendingPublish::Lost => fresh(self, &task),
+            };
+        }
+
+        // A segmented checkpoint is reconciled file by file; one bad segment
+        // never discards the others.
+        let segments = self.list_segments(&task.task_id)?;
+        if !segments.is_empty() {
+            let usable = task.total_bytes.is_some()
+                && task
+                    .etag
+                    .as_deref()
+                    .is_some_and(crate::engine::is_strong_etag)
+                && task
+                    .part_path
+                    .as_deref()
+                    .is_some_and(|root| Path::new(root).is_dir());
+            if !usable {
+                return fresh(self, &task);
+            }
+            let root = PathBuf::from(task.part_path.as_deref().unwrap_or_default());
+            let mut persisted = 0u64;
+            for segment in &segments {
+                let path = crate::segments::segment_path(&root, segment.idx);
+                let trusted = match crate::segments::open_segment(&path, segment.persisted) {
+                    Ok((_file, trusted)) => trusted,
+                    Err(_) => 0,
+                };
+                self.update_segment_progress(&task.task_id, segment.idx, trusted)?;
+                persisted += trusted;
+            }
+            return self.settle(
+                &task,
+                TaskState::Queued,
+                persisted,
+                task.total_bytes,
+                task.etag.as_deref(),
+                task.part_path.as_deref(),
+                None,
+                None,
+                "recover_segments",
+            );
+        }
+
+        let target_meta = fs::metadata(target_path).ok();
+        if task.evidence {
+            // This task's completion is only proven by a recorded publish or by
+            // its expected checksum; a same-length file at the target is not ours.
+            if let Some(meta) = &target_meta {
+                let proven = task
+                    .checksum
+                    .as_ref()
+                    .is_some_and(|checksum| file_matches(target_path, checksum).unwrap_or(false));
+                if proven {
+                    return self.settle(
+                        &task,
+                        TaskState::Completed,
+                        meta.len(),
+                        Some(meta.len()),
+                        task.etag.as_deref(),
+                        None,
+                        None,
+                        None,
+                        "recover_verified",
+                    );
+                }
+                return destination_taken(
+                    self,
+                    &task,
+                    "destination exists without publish evidence",
+                );
+            }
+        } else if let Some(meta) = &target_meta {
+            // Rows from before segmented transfers keep the length rule.
+            let part_exists = task
+                .part_path
+                .as_deref()
+                .is_some_and(|part| Path::new(part).exists());
+            if !part_exists && task.total_bytes.is_none_or(|total| total == meta.len()) {
+                return self.settle(
+                    &task,
+                    TaskState::Completed,
+                    meta.len(),
+                    Some(meta.len()),
+                    task.etag.as_deref(),
+                    None,
+                    None,
+                    None,
+                    "recover_completed",
+                );
             }
         }
-        Ok(recovered)
+
+        if let (Some(part), Some(etag)) = (task.part_path.as_deref(), task.etag.as_deref()) {
+            if crate::engine::is_strong_etag(etag) {
+                if let Ok(meta) = fs::metadata(part) {
+                    if meta.len() > 0 {
+                        return self.settle(
+                            &task,
+                            TaskState::Queued,
+                            meta.len(),
+                            task.total_bytes,
+                            Some(etag),
+                            Some(part),
+                            None,
+                            None,
+                            "recover_resumable",
+                        );
+                    }
+                }
+            }
+        }
+
+        fresh(self, &task)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use tempfile::tempdir;
 
     fn sample_input(req_id: &str, url: &str) -> NewTaskInput {
@@ -784,6 +1199,7 @@ mod tests {
             source_ref: url.to_owned(),
             origin_key: "http://127.0.0.1:8080".to_owned(),
             managed_target: "C:/tmp/file.bin".to_owned(),
+            checksum: None,
         }
     }
 
@@ -855,6 +1271,15 @@ mod tests {
             )
             .unwrap();
 
+        // t1 is a row written before publish evidence existed.
+        store
+            .conn
+            .execute(
+                "UPDATE tasks SET evidence = 0 WHERE task_id = ?1",
+                params![t1.task_id],
+            )
+            .unwrap();
+
         let mut inp2 = sample_input("r2", "http://127.0.0.1/part.bin");
         inp2.managed_target = dir.path().join("part.bin").to_string_lossy().into_owned();
         let (t2, _) = store.submit_task(inp2).unwrap();
@@ -884,6 +1309,321 @@ mod tests {
         assert_eq!(r2.bytes_written, 3);
     }
 
+    /// A database written by PLAN-002/003 has none of the new columns.
+    fn legacy_database(path: &Path, task_id: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL UNIQUE,
+                owner_principal TEXT NOT NULL,
+                source_app_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                origin_key TEXT NOT NULL,
+                managed_target TEXT NOT NULL,
+                state TEXT NOT NULL,
+                bytes_written INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NULL,
+                etag TEXT NULL,
+                part_path TEXT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                error_code TEXT NULL,
+                error_message TEXT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(owner_principal, request_id)
+            );
+            INSERT INTO tasks (task_id, owner_principal, source_app_id, request_id, request_fingerprint,
+                source_type, source_ref, origin_key, managed_target, state, bytes_written, created_at, updated_at)
+            VALUES ('tsk_old', 'app-a', 'auto-get', 'r-old', 'fp', 'http', 'http://127.0.0.1/old.bin',
+                'http://127.0.0.1', 'C:/tmp/old.bin', 'queued', 0, 1, 1);",
+        )
+        .unwrap();
+        assert!(task_id.is_empty() || task_id == "tsk_old");
+    }
+
+    #[test]
+    fn old_database_upgrades_repeatably_and_keeps_its_rows() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("tasks.db");
+        legacy_database(&db_path, "tsk_old");
+
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let old = store.get_task_internal("tsk_old").unwrap().unwrap();
+        assert!(!old.evidence);
+        assert_eq!(old.checksum, None);
+        assert_eq!(old.transfer_gen, 0);
+        assert_eq!(old.publish_intent, None);
+        assert!(store.list_segments("tsk_old").unwrap().is_empty());
+
+        let (created, was_created) = store
+            .submit_task(sample_input("r1", "http://127.0.0.1/a.bin"))
+            .unwrap();
+        assert!(was_created);
+        assert!(created.evidence);
+
+        // Opening the upgraded database again neither fails nor duplicates columns.
+        drop(store);
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let (replayed, was_created) = store
+            .submit_task(sample_input("r1", "http://127.0.0.1/a.bin"))
+            .unwrap();
+        assert!(!was_created);
+        assert_eq!(replayed.task_id, created.task_id);
+        let mut columns = Vec::new();
+        {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(tasks)").unwrap();
+            let names = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+            for name in names {
+                columns.push(name.unwrap());
+            }
+        }
+        assert_eq!(columns.iter().filter(|name| *name == "evidence").count(), 1);
+    }
+
+    fn running_task(store: &mut TaskStore, target: &Path, req_id: &str) -> TaskRecord {
+        let mut input = sample_input(req_id, "http://127.0.0.1/range.bin");
+        input.managed_target = target.to_string_lossy().into_owned();
+        let (task, _) = store.submit_task(input).unwrap();
+        store
+            .transition_state(
+                &task.task_id,
+                task.version,
+                TaskState::Running,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("start"),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn segment_recovery_truncates_uncommitted_tails_and_redoes_short_files() {
+        use crate::segments::{open_segment, segment_path};
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("out.bin");
+        let root = dir.path().join(".auto-get-tsk");
+        let mut store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
+        let mut task = running_task(&mut store, &target, "s1");
+        fs::create_dir_all(&root).unwrap();
+        store
+            .replace_segments(&task.task_id, 1, &[(0, 9), (10, 19), (20, 29)])
+            .unwrap();
+        // Segments fully, partly and wrongly persisted on disk.
+        fs::write(segment_path(&root, 0), [7u8; 10]).unwrap();
+        fs::write(segment_path(&root, 1), [7u8; 6]).unwrap();
+        fs::write(segment_path(&root, 2), [7u8; 2]).unwrap();
+        store.update_segment_progress(&task.task_id, 0, 10).unwrap();
+        store.update_segment_progress(&task.task_id, 1, 4).unwrap();
+        store.update_segment_progress(&task.task_id, 2, 5).unwrap();
+        task = store
+            .transition_state(
+                &task.task_id,
+                task.version,
+                TaskState::Running,
+                19,
+                Some(30),
+                Some("\"v1\""),
+                Some(root.to_string_lossy().as_ref()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let recovered = store.get_task_internal(&task.task_id).unwrap().unwrap();
+        assert_eq!(recovered.state, TaskState::Queued);
+        assert_eq!(recovered.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(recovered.part_path.as_deref(), root.to_str());
+
+        let segments = store.list_segments(&task.task_id).unwrap();
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.persisted)
+                .collect::<Vec<_>>(),
+            vec![10, 4, 0]
+        );
+        assert_eq!(recovered.bytes_written, 14);
+        assert_eq!(fs::metadata(segment_path(&root, 0)).unwrap().len(), 10);
+        assert_eq!(fs::metadata(segment_path(&root, 1)).unwrap().len(), 4);
+        assert_eq!(fs::metadata(segment_path(&root, 2)).unwrap().len(), 0);
+        // The next activation reopens exactly at the trusted offsets.
+        assert_eq!(open_segment(&segment_path(&root, 1), 4).unwrap().1, 4);
+    }
+
+    #[test]
+    fn publish_intent_settles_every_interrupted_window_by_identity() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("tasks.db");
+        let target = dir.path().join("out.bin");
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let mut task = running_task(&mut store, &target, "w1");
+        let stage = dir.path().join(".auto-get-stage.part");
+        fs::write(&stage, b"published-bytes").unwrap();
+        let identity = crate::publish::file_identity(&stage).unwrap();
+        task = store
+            .transition_state(
+                &task.task_id,
+                task.version,
+                TaskState::Verifying,
+                15,
+                Some(15),
+                Some("\"v1\""),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let intent = PublishIntent {
+            stage_path: stage.clone(),
+            total: 15,
+            identity: identity.clone(),
+        };
+        store
+            .record_publish_intent(&task.task_id, task.version, &intent)
+            .unwrap();
+        assert!(store
+            .record_publish_intent(&task.task_id, task.version + 7, &intent)
+            .is_err());
+
+        // Window 1: intent recorded, link not made -> the stage is linked again.
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let done = store.get_task_internal(&task.task_id).unwrap().unwrap();
+        assert_eq!(done.state, TaskState::Completed);
+        assert_eq!(done.bytes_written, 15);
+        assert_eq!(done.publish_intent, None);
+        assert_eq!(fs::read(&target).unwrap(), b"published-bytes");
+        assert!(!stage.exists());
+
+        // Window 2: a same-length foreign file occupies the target; it stays.
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let other = running_task(&mut store, &target, "w2");
+        let other_stage = dir.path().join(".auto-get-other.part");
+        fs::write(&other_stage, b"other-staged!!").unwrap();
+        let other_intent = PublishIntent {
+            stage_path: other_stage.clone(),
+            total: 15,
+            identity: crate::publish::file_identity(&other_stage).unwrap(),
+        };
+        store
+            .record_publish_intent(&other.task_id, other.version, &other_intent)
+            .unwrap();
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let failed = store.get_task_internal(&other.task_id).unwrap().unwrap();
+        assert_eq!(failed.state, TaskState::Failed);
+        assert_eq!(failed.error_code.as_deref(), Some("destination_exists"));
+        assert_eq!(fs::read(&target).unwrap(), b"published-bytes");
+
+        // Window 3: nothing of the stage is left and no destination exists.
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let third = running_task(&mut store, &dir.path().join("third.bin"), "w3");
+        let lost = PublishIntent {
+            stage_path: dir.path().join(".auto-get-lost.part"),
+            total: 15,
+            identity: None,
+        };
+        store
+            .record_publish_intent(&third.task_id, third.version, &lost)
+            .unwrap();
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let requeued = store.get_task_internal(&third.task_id).unwrap().unwrap();
+        assert_eq!(requeued.state, TaskState::Queued);
+        assert_eq!(requeued.bytes_written, 0);
+    }
+
+    #[test]
+    fn evidence_tasks_complete_only_with_proof() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("out.bin");
+        fs::write(&target, b"foreign-file!!").unwrap();
+        let mut store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
+
+        // Same length as the resource, but nothing proves it is the product.
+        let plain = running_task(&mut store, &target, "e1");
+        store
+            .update_progress(&plain.task_id, plain.version, 0, Some(14))
+            .unwrap();
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let failed = store.get_task_internal(&plain.task_id).unwrap().unwrap();
+        assert_eq!(failed.state, TaskState::Failed);
+        assert_eq!(failed.error_code.as_deref(), Some("destination_exists"));
+        assert_eq!(fs::read(&target).unwrap(), b"foreign-file!!");
+
+        // A matching expected checksum is itself proof of the file's content.
+        let mut input = sample_input("r2", "http://127.0.0.1/range.bin");
+        input.managed_target = target.to_string_lossy().into_owned();
+        input.checksum = Some(ExpectedChecksum::parse("crc32", "00000000").unwrap());
+        let (checked, _) = store.submit_task(input).unwrap();
+        store
+            .transition_state(
+                &checked.task_id,
+                checked.version,
+                TaskState::Running,
+                0,
+                Some(14),
+                None,
+                None,
+                None,
+                None,
+                Some("start"),
+            )
+            .unwrap();
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let still = store.get_task_internal(&checked.task_id).unwrap().unwrap();
+        assert_eq!(
+            still.state,
+            TaskState::Failed,
+            "checksum does not match the target"
+        );
+
+        let mut input = sample_input("r3", "http://127.0.0.1/range.bin");
+        input.managed_target = target.to_string_lossy().into_owned();
+        input.checksum = Some(
+            ExpectedChecksum::parse(
+                "sha256",
+                &format!("{:x}", Sha256::digest(b"foreign-file!!")),
+            )
+            .unwrap(),
+        );
+        let (proven, _) = store.submit_task(input).unwrap();
+        let proven = store
+            .transition_state(
+                &proven.task_id,
+                proven.version,
+                TaskState::Running,
+                0,
+                Some(14),
+                None,
+                None,
+                None,
+                None,
+                Some("start"),
+            )
+            .unwrap();
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let done = store.get_task_internal(&proven.task_id).unwrap().unwrap();
+        assert_eq!(done.state, TaskState::Completed);
+        assert_eq!(done.bytes_written, 14);
+        assert_eq!(
+            done.checksum.as_ref().map(|c| c.value.as_str()),
+            Some(done_checksum().as_str())
+        );
+    }
+
+    fn done_checksum() -> String {
+        format!("{:x}", Sha256::digest(b"foreign-file!!"))
+    }
+
     #[test]
     fn filtered_list_pagination_and_source_summaries() {
         let dir = tempdir().unwrap();
@@ -898,6 +1638,7 @@ mod tests {
             source_ref: url.to_owned(),
             origin_key: "http://127.0.0.1:8080".to_owned(),
             managed_target: target.to_owned(),
+            checksum: None,
         };
 
         let (t1, _) = store
