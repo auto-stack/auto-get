@@ -147,6 +147,11 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - 重启恢复（2026-12-01，AutoScape `57039ed`，真实服务；脚本 `t03/recover_joint.py`）：前一进程停在 `browser_cancelled` 后退出，重启的 AutoScape 记 `recovered_confirmed`，服务新建唯一任务并完成，文件一致（进程 5.53 s）；停在 `prepared` 且无浏览器停止记录时记 `recovered_closed`，服务放弃意图，无任务、无文件、零传输（进程 4.25 s）。
 - [ ] T-04 走通真实联合下载和定位
   - owner_stage: work。依赖 T-02、T-03。用正式 Windows 启动方式完成 V-01、V-04、V-05，核对任务 ID、来源、文件和浏览器状态。
+  - 进行中（2026-12-01 02:28 工作站解锁后）：
+    - AutoGet 发布件：在干净的 `main`（`43eb78f`）上 `scripts/release.py build` → `auto-get-0.1.0+43eb78f`（24 件，1m07s），`install-autoget-release.ps1` 校验身份并装入组合树 `apps/auto-get/dist`。
+    - 组合树 `D:/autostack/.wt/os-007/auto-os`（分支 `plan-007-compose`，基线 `77e3fd3`）：gitlink `apps/auto-get` → `43eb78f`、`apps/auto-scape` → `b1bac88`；AutoScape 原生 exe 由 `apps/auto-scape/scripts/build-auto-os.ps1 -MirrorRoot D:/autostack` 在子模块内构建（7m09s）。
+    - 真实点击联合（`t03/joint_real.py`，`wvclick` 真实鼠标，真实服务，组合树 exe）：接受——`seen → accepting → prepared → browser_cancelled → confirmed`，服务恰一个任务（`autoscape`、`handoff:<id>`、`completed`），文件逐字节一致，进程 8.63s；拒绝——`seen → released → finished`，服务零任务，浏览器完成，文件一致，进程 9.03s。
+    - 桌面宿主构建受阻（均为上游既有状态，非本计划改动）：Vue 入口依赖的 `auto`（auto-man）`--locked` 构建失败——auto-man 主检出 `Cargo.lock` 已被别的会话改动且与 auto-ui 主干不一致；AutoOS 桌面宿主 `os-desktop`/`auto-ui-tool` 在 auto-ui 主干及两组固定基线（AutoScape pin `b5874336`、OS-082 pin `9e6ef8e1`）上默认特性均编不过（`ase_gallery.rs` 无条件引用仅 `ace-bridge` 可见的模块）；`os-desktop` 的 `Cargo.lock` 与这些兄弟依赖不一致。正在尝试带 `ace-bridge` 构建。
   - 部分证据（未完成）：见 T-03 的无桌面输入联合验证（覆盖 V-04 的任务 ID、来源与文件字节，V-01 的拒绝后浏览器完成、AutoGet 零任务）。未完成部分：经 AutoOS 桌面正式启动 AutoScape 并取得宿主投递的配置（依赖 AutoUI PLAN-135 合入后的桌面构建）、真实鼠标点击（工作站自 2026-12-01 01:05 起锁屏）、V-05 的错误服务与旧能力。
 - [ ] T-05 验证中断与重启并提交证据
   - owner_stage: work。依赖 T-02–04。复跑 V-02、V-03 和既有服务/FeaturePack 兼容，记录实际配置、进程与执行时间，交 AC-01–04。
