@@ -4,18 +4,19 @@ Status: v0.1 baseline; delivered by [PLAN-001](../plans/archived/001-http-cli.md
 
 ## 1. 适用范围与定位
 
-`auto-get` CLI 与同包导出的 `download_core` 库提供单文件 HTTP(S) 流式下载能力。底层传输复用 `a2r-std::http` 的 `transfer_download` 与 `transfer_wait_typed`。[AutoLang 文件传输契约](../../../auto-lang/docs/specs/stdlib/design/http-file-transfer.md)
+`auto-get` CLI 支持批量提交 HTTP(S) URL，各项依次使用同包导出的 `download_core` 单文件流式下载。底层传输复用 `a2r-std::http` 的 `transfer_download` 与 `transfer_wait_typed`。[AutoLang 文件传输契约](../../../auto-lang/docs/specs/stdlib/design/http-file-transfer.md)
 
 ## 2. CLI 语法与参数解析
 
 ```text
-Usage: auto-get URL [-O FILE]
+Usage: auto-get [URL ...] [-i FILE] [-O FILE]
 ```
 
-- 接受一个 URL 和一个可选 `-O FILE`；`-O FILE` 可放在 URL 之前或之后。
-- `-O` 最多出现一次，且必须附带非空路径参数。
-- `--help` 与 `-h` 仅允许作为唯一参数出现，输出 `Usage: auto-get URL [-O FILE]` 并以退出码 `0` 结束；附带其他参数时按用法错误处理。
-- 除 `-O`、`-h`、`--help` 外，以 `-` 开头的参数、缺失 URL 或多余位置参数均按用法错误拒绝。
+- 接受一个或多个位置 URL、一个 URL 清单，或两者合用。先按命令行顺序处理位置 URL，再按行处理清单。至少需要一项。
+- `-i FILE` 读取 UTF-8，每行一个 URL。允许文件开头的 UTF-8 BOM 和 CRLF，去掉每行首尾空白并跳过空行。无效行报原始行号，诊断省略 URL。
+- `-O FILE` 仅在总条数为一时可用，可以放在 URL 前后。两个选项各最多出现一次，均须带非空路径。
+- `--help` 与 `-h` 仅允许作为唯一参数，输出用法并以退出码 0 结束。其余以 `-` 开头的未知参数按用法错误拒绝。
+- 传输前完成所有条目的 URL 和输出文件名校验。进入传输后每项独立发布，某项失败时继续下一项。
 
 ## 3. URL 校验与默认文件名
 
@@ -49,9 +50,9 @@ Usage: auto-get URL [-O FILE]
 
 | 退出码 | 场景 | 标准输出 / 标准错误 |
 |---|---|---|
-| `0` | `--help`/`-h` 或下载发布成功 | `Usage: auto-get URL [-O FILE]` 或 `Saved <destination> (<bytes> bytes)` 输出到 stdout |
-| `1` | 传输失败、TLS 失败、非 200、部分响应、文件或竞争错误 | `auto-get: <error>` 输出到 stderr，错误信息不包含请求 URL 及其查询串 |
-| `2` | 参数错误、非法 URL、URL 凭据、危险默认文件名 | `auto-get: <error>\nUsage: auto-get URL [-O FILE]` 输出到 stderr，不发起网络请求 |
+| `0` | `--help`/`-h` 或全部下载成功 | 用法或每个已保存文件的 `Saved <destination> (<bytes> bytes)` 输出到 stdout |
+| `1` | 清单无法读取或任一项传输、TLS、响应、文件或竞争错误 | 错误输出到 stderr，批量传输错误附条目序号和目标名，省略请求 URL 及其查询串 |
+| `2` | 参数错误、无效编码、非法 URL、URL 凭据、危险默认文件名 | 诊断及用法输出到 stderr，发出任何网络请求前退出 |
 
 ## 7. 库接口（`download_core`）
 

@@ -113,6 +113,82 @@ class CliTests(unittest.TestCase):
         self.cli(self.origin + "/folder/")
         self.assertEqual((self.folder / "index.html").read_bytes(), BODY)
 
+    def test_multiple_urls_in_one_invocation(self):
+        result = self.cli(self.origin + "/first.zip", self.origin + "/second.bin")
+        self.assertEqual(self.requests, ["/first.zip", "/second.bin"])
+        for name in ("first.zip", "second.bin"):
+            self.assertEqual((self.folder / name).read_bytes(), BODY)
+            self.assertIn(f"Saved {name} ({len(BODY)} bytes)", result.stdout)
+
+    def test_input_file_accepts_utf8_bom_crlf_and_blank_lines(self):
+        manifest = self.folder / "下载清单.txt"
+        manifest.write_bytes(
+            f"\ufeff  {self.origin}/file-a.bin  \r\n\r\n{self.origin}/file-b.bin\r\n".encode("utf-8")
+        )
+        self.cli("-i", manifest)
+        self.assertEqual(self.requests, ["/file-a.bin", "/file-b.bin"])
+        self.assertEqual((self.folder / "file-a.bin").read_bytes(), BODY)
+        self.assertEqual((self.folder / "file-b.bin").read_bytes(), BODY)
+
+    def test_positional_urls_precede_file_urls_and_single_file_item_allows_output(self):
+        manifest = self.folder / "urls.txt"
+        manifest.write_text(f"{self.origin}/listed.bin\n", encoding="utf-8")
+        self.cli("-i", manifest, self.origin + "/argument.bin")
+        self.assertEqual(self.requests, ["/argument.bin", "/listed.bin"])
+        self.assertEqual((self.folder / "argument.bin").read_bytes(), BODY)
+        self.assertEqual((self.folder / "listed.bin").read_bytes(), BODY)
+
+        self.cli("-i", manifest, "-O", "renamed.bin")
+        self.assertEqual(self.requests[-1], "/listed.bin")
+        self.assertEqual((self.folder / "renamed.bin").read_bytes(), BODY)
+
+    def test_invalid_input_and_ambiguous_output_fail_before_download(self):
+        invalid = self.folder / "invalid.txt"
+        invalid.write_bytes(
+            f"{self.origin}/valid.bin\r\n\r\nfile:///secret?token=hidden\r\n".encode("utf-8")
+        )
+        binary = self.folder / "binary.txt"
+        binary.write_bytes(b"\xff")
+        empty = self.folder / "empty.txt"
+        empty.write_bytes(b" \r\n\t")
+        valid = self.folder / "valid.txt"
+        valid.write_text(f"{self.origin}/first.bin\n", encoding="utf-8")
+        for args, code, diagnostic in (
+            (("-i", invalid), 2, "input file line 3"),
+            (("-i", binary), 2, "input file must be UTF-8"),
+            (("-i", empty), 2, "at least one URL is required"),
+            (("-i", "missing.txt"), 1, "could not read input file"),
+            (("-i",), 2, "-i requires a path"),
+            (("-i", valid, "-i", valid), 2, "-i may be specified only once"),
+            (
+                (self.origin + "/second.bin", "-i", valid, "-O", "out.bin"),
+                2,
+                "-O requires exactly one URL",
+            ),
+        ):
+            with self.subTest(args=args):
+                result = self.cli(*args, code=code)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("token=hidden", result.stderr)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(list(self.folder.glob("*.bin")), [])
+
+    def test_batch_continues_after_http_failure_and_output_collision(self):
+        result = self.cli(
+            self.origin + "/first/same.bin",
+            self.origin + "/second/same.bin",
+            self.origin + "/missing?token=hidden",
+            self.origin + "/last.bin",
+            code=1,
+        )
+        self.assertEqual(self.requests, ["/first/same.bin", "/missing", "/last.bin"])
+        self.assertIn("download 2 (same.bin)", result.stderr)
+        self.assertIn("download 3 (missing): unexpected HTTP 404", result.stderr)
+        self.assertNotIn("token=hidden", result.stderr)
+        self.assertEqual((self.folder / "same.bin").read_bytes(), BODY)
+        self.assertEqual((self.folder / "last.bin").read_bytes(), BODY)
+        self.assertFalse((self.folder / "missing").exists())
+
     def test_failed_or_partial_responses_never_publish(self):
         for path, diagnostic in (
             ("missing", "HTTP 404"),
