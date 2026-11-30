@@ -1,6 +1,6 @@
 # AutoGet HTTP CLI 规范
 
-Status: v0.1 baseline; delivered by [PLAN-001](../plans/archived/001-http-cli.md) (commit `c41dd3051c5fa72c725701e02347f5a98f9066d0`, AutoLang `a2r-std` baseline `8a61741ae6bea798a92121b63bdbf790eaf76a64`).
+单文件能力由 [PLAN-001](../plans/archived/001-http-cli.md) 交付（`c41dd3051c5fa72c725701e02347f5a98f9066d0`）。多 URL 和输入清单由 PLAN-005 交付（`0fce0bdb95f0c2d87597a45f9a0cded47764020a`）。AutoLang `a2r-std` 验证基线为 `8a61741ae6bea798a92121b63bdbf790eaf76a64`。
 
 ## 1. 适用范围与定位
 
