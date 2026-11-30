@@ -187,6 +187,8 @@ touched_goals: []
 
 复跑（修复后）：单测 22/22、CLI 12/12、服务 17/17（连续三轮）、双轨 7/7、托管 6/6；新增用例最慢 VM 7.53s（机器同时有他人构建）。既有断言的两处调整均为把时序上界换成语义不变量：V-03 坏分片“不得跑完整区间”，V-04 短 206 场景“四片各至少一次、每片至多四次、全部被截断”。
 
+- `stage: merge | key: PLAN-006:r1 | outcome: pass | reviewed: 71673ea（第二轮复审 pass） | landed: main 本地 6b80443..归档提交，代码与已复审提交一致，其后仅文档 | docs: SD-01 downloads-service.md v0.4、SD-02 download-center-and-featurepack.md v0.3，按复审 N1/N2 改正两句措辞（checksum 多余成员被忽略；单连接续传分支只读取未校验归属的 part_path 元数据） | 文档检查: 5 份变更文档 57 个相对链接全部可达 | 统一回归: 复用第二轮复审在同一代码上的结果（单测 22/22、CLI 12/12、服务 17/17、双轨 7/7、托管 6/6）；归档提交上另跑单测 22/22；合入时机器上有他人会话的 cargo/rustc 在构建，未叠加全量重跑 | archived: 计划移入 docs/plans/archived，roadmap 与 README 链接更新 | cleaned: D:/autostack/plan-artifacts/plan-006/ 删除，必要结论已并入本文件 | pushed: 否，待用户确认
+
 ## 10. 待澄清事项
 
 - ~~T-01 用本机 Windows 的同卷暂存、文件身份接口和故障注入夹具确认发布恢复实现。实测确认缺省分片阈值和有界网络重试参数，记录数值及理由后再推进相关实施任务。~~ 已完成，数值与理由见 §8 T-01。
