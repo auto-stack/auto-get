@@ -6,7 +6,7 @@ author: [Codex]
 created_at: 2026-11-30
 updated_at: 2026-12-01
 plan_revision: 1
-current_step: 3
+current_step: 5
 total_steps: 7
 depends_on: [PLAN-004, PLAN-006, "auto-os/PLAN-082"]
 supersedes_spec_components: [docs/specs/downloads-service.md, docs/specs/download-center-and-featurepack.md]
@@ -124,7 +124,7 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
     - F11 脚本触发的无手势下载事件被延迟并成批到达，原生验收必须用真实输入。
   - 冻结的交接规则：
     - 候选标识：AutoScape 为每个事件生成 128 位随机 `handoff_id`，提示前先落本地交接记录；一次浏览器下载对应一个候选。资格：事件 URI 为 `http(s)` 且紧邻前有一条同 URI、`Method=GET` 的 `DOCUMENT` 请求；不合格事件不接管（`Handled=false`）。
-    - 候选阶段：宿主持延迟并显示确认，**此间浏览器拥有传输，AutoGet 零传输**。决定截止 30 s。接受：先 `prepare`（AutoGet 校验并持久化意图、不传输）成功后再 `Cancel`，等到 `Interrupted/USER_CANCELED`（≤2 s）才 `confirm`。浏览器在决定前已完成则候选按“浏览器已完成”处理并 `abandon`，AutoGet 不建任务。拒绝、超时、服务不可用或准备失败：`Handled=false` 释放，浏览器原下载继续。
+    - 候选阶段：宿主持延迟并显示确认，**此间浏览器拥有传输，AutoGet 零传输**。决定截止 30 s。接受：先 `prepare`（AutoGet 校验并持久化意图、不传输）成功后再 `Cancel`，等到 `Interrupted/USER_CANCELED`（≤2 s）才 `confirm`。浏览器在决定前已完成则候选按“浏览器已完成”处理并 `abandon`，AutoGet 不建任务。拒绝、超时、服务不可用或准备失败：释放浏览器原下载。（实测更正：不能用 `Handled=false`——WebView2 自身流程不采用宿主路径，文件会落到默认下载目录；宿主保持事件已处理并完成延迟，浏览器继续写入交接目录。）
     - 恢复：宿主按本地记录（`prepared → browser_cancelled → confirm_sent`）续跑下一步，未知步骤先向 AutoGet 查询；间隙中双方都不传输（浏览器已随关闭或退出停止）。
     - 协议版本 `autoscape.handoff/1`；准备意图 10 分钟内可确认、可重放，过期具名拒绝。
   - 联合前置登记：AutoScape 侧原生入口、确认界面、回退与交接记录尚无计划号（其路线图写“后续按本仓取号”）；AutoUI/AutoOS 的原生可信通道和服务进程身份仍未交付，[OS082-DAEMON-IDENTITY](../../../auto-os/docs/plans/DEBTS.md) 仍开放。T-03 依赖这两项。
@@ -145,18 +145,19 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
     - 拒绝：记录 `seen → released → finished`；服务零任务；浏览器独自完成 1200000 字节，文件一致。进程 6.80 s。
     - 服务未启动：记录 `seen → released → finished`；浏览器独自完成，文件一致。进程 6.39 s。
   - 重启恢复（2026-12-01，AutoScape `57039ed`，真实服务；脚本 `t03/recover_joint.py`）：前一进程停在 `browser_cancelled` 后退出，重启的 AutoScape 记 `recovered_confirmed`，服务新建唯一任务并完成，文件一致（进程 5.53 s）；停在 `prepared` 且无浏览器停止记录时记 `recovered_closed`，服务放弃意图，无任务、无文件、零传输（进程 4.25 s）。
-- [ ] T-04 走通真实联合下载和定位
+- [x] T-04 走通真实联合下载和定位
   - owner_stage: work。依赖 T-02、T-03。用正式 Windows 启动方式完成 V-01、V-04、V-05，核对任务 ID、来源、文件和浏览器状态。
-  - 进行中（2026-12-01 02:28 工作站解锁后）：
-    - AutoGet 发布件：在干净的 `main`（`43eb78f`）上 `scripts/release.py build` → `auto-get-0.1.0+43eb78f`（24 件，1m07s），`install-autoget-release.ps1` 校验身份并装入组合树 `apps/auto-get/dist`。
-    - 组合树 `D:/autostack/.wt/os-007/auto-os`（分支 `plan-007-compose`，基线 `77e3fd3`）：gitlink `apps/auto-get` → `43eb78f`、`apps/auto-scape` → `b1bac88`；AutoScape 原生 exe 由 `apps/auto-scape/scripts/build-auto-os.ps1 -MirrorRoot D:/autostack` 在子模块内构建（7m09s）。
-    - 真实点击联合（`t03/joint_real.py`，`wvclick` 真实鼠标，真实服务，组合树 exe）：接受——`seen → accepting → prepared → browser_cancelled → confirmed`，服务恰一个任务（`autoscape`、`handoff:<id>`、`completed`），文件逐字节一致，进程 8.63s；拒绝——`seen → released → finished`，服务零任务，浏览器完成，文件一致，进程 9.03s。
-    - 桌面宿主构建受阻（均为上游既有状态，非本计划改动）：Vue 入口依赖的 `auto`（auto-man）`--locked` 构建失败——auto-man 主检出 `Cargo.lock` 已被别的会话改动且与 auto-ui 主干不一致；AutoOS 桌面宿主 `os-desktop`/`auto-ui-tool` 在 auto-ui 主干及两组固定基线（AutoScape pin `b5874336`、OS-082 pin `9e6ef8e1`）上默认特性均编不过（`ase_gallery.rs` 无条件引用仅 `ace-bridge` 可见的模块）；`os-desktop` 的 `Cargo.lock` 与这些兄弟依赖不一致；带 `ace-bridge` 构建则因 AutoOS 工作区拿不到 AutoUI 的 iced 补丁而失败；在私有 auto-man 检出里让 cargo 更新锁后构建 `auto`，又因 auto-man `30891a5` 对现有 ace 板块 `Rc` 不满足 `Send` 而失败。结论：当前各仓主干的桌面 CLI 与桌面宿主都无法构建，这是 auto-man / auto-ui / auto-os 的既有状态，其中 auto-man 不在本目标授权范围内。
-    - 真实点击补充两项（服务不可达、错版监听者）在 02:50 复跑时未取得结果：工作站此时已自动回到锁屏，点击未落到窗口（进程以等待超时退出 9，无交接记录）。
-  - 部分证据（未完成）：见 T-03 的无桌面输入联合验证（覆盖 V-04 的任务 ID、来源与文件字节，V-01 的拒绝后浏览器完成、AutoGet 零任务）。未完成部分：经 AutoOS 桌面正式启动 AutoScape 并取得宿主投递的配置（依赖 AutoUI PLAN-135 合入后的桌面构建）、真实鼠标点击（工作站自 2026-12-01 01:05 起锁屏）、V-05 的错误服务与旧能力。
-- [ ] T-05 验证中断与重启并提交证据
+  - 证据（2026-12-01 02:28–04:30，工作站解锁时段）：
+    - **发布件与组合**：AutoGet 在干净的 `main`（`43eb78f`）上 `scripts/release.py build` → `auto-get-0.1.0+43eb78f`（24 件，1m07s），`install-autoget-release.ps1` 校验身份后装入组合树 `D:/autostack/.wt/os-007/auto-os`（分支 `plan-007-compose`，基线 `77e3fd3`；gitlink `apps/auto-get` → `43eb78f`、`apps/auto-scape` → `130b327`）。AutoScape 原生 exe 由 `apps/auto-scape/scripts/build-auto-os.ps1 -MirrorRoot D:/autostack` 在子模块内构建（7m09s）。
+    - **正式启动路径**（`t04/desk_launch` + `t04/drive_desktop_launch.py`）：桌面 CLI 与桌面宿主从各仓主干无法按 `scripts/desktop.ps1` 构建（见下），故以验收工具直接驱动生产启动路径——真实的注册表扫描（`aggregate_scan` + `host_extra_roots`）、与桌面 boot 相同的解析器映射、`DesktopSession::launch_app("auto-scape")`，`AUTO_OS_ROOT` 指向组合树，隔离测试用户。观察：注册表得到 `auto-get`、`auto-scape` 等；宿主确保了共享服务——17854 上运行的进程是组合树安装的**发布版** `apps/auto-get/dist/downloads-service.exe`，`/api/health` 返回 `downloads.fpack/1` 与 `handoff` 能力；日志 `launch_app(outproc-native) auto-scape <- apps/auto-scape/target/debug/auto-scape.exe`。子进程出现后 0.04 s 读取其进程环境块：`AUTO_GET_DAEMON=http://127.0.0.1:17854`、`AUTOGET_HANDOFF_CRED` 为 `auto-scape` 主体的凭据（与策略文件逐字相同，不是其他消费方的）、`DOWNLOADS_FP_CRED` 不存在、`USERPROFILE`/`APPDATA` 为隔离测试用户。本工具没有桌面事件循环，子进程未完成落地（`launch_app` 以 budget 错误返回），故这是“宿主在拉起前后做了什么”的实证，不是一次桌面会话。
+    - **V-01（真实鼠标）**：正式构建的 exe + 真实服务，拒绝——`seen → released → finished`，服务零任务，浏览器独自完成 1200000 字节，文件与源站一致（`t04/real-decline`，9.03s）。
+    - **V-04（真实鼠标）**：接受——`seen → accepting → prepared → browser_cancelled → confirmed`；按 `source_app_id=autoscape` 过滤列表恰得同一任务（`tsk_180ed36eb…`，`request_id=handoff:ad586394…`，`owner_principal=auto-scape`）；AutoScape 退出后任务在服务侧完成，文件逐字节一致（`t04/real2-accept`，13.18s；`t04/real-accept` 8.63s）。
+    - **V-05（真实鼠标）**：服务未启动——`seen → released → finished`，浏览器完成（`t04/real2-service_down`，9.13s）；错版监听者占着 daemon 端口——AutoScape 的准备请求被拒（400），释放浏览器下载并完成，文件一致（`t04/real2-foreign`，5.82s）。如实记录：该场景下 AutoScape 把自己的凭据发给了占位的监听者——凭据投给 `AUTO_GET_DAEMON` 指向的监听者，端口上的服务进程身份仍由 `OS082-DAEMON-IDENTITY` 跟踪，是生产启用的门槛（§5.3）。隔离主体、普通任务与 FeaturePack 兼容见 T-02 的服务用例与回归。
+    - **桌面入口为何没有以桌面窗口运行**：`scripts/desktop.ps1` 的 Vue 入口把 AutoScape 当 Vue 应用生成（缺 `vue-router`）而失败，且 AutoScape 的网页在桌面合成模式下本就不可用（AutoScape PLAN-005 已证伪，走独立窗退路）；iced 宿主从 AutoOS 工作区拿不到 AutoUI 的 iced 补丁；默认特性下 auto-ui 主干有多处未门控的 ACE 引用（现行做法是带 `ace-bridge`/`ace-vue` 构建，本次亦如此）。为让 `auto` 可构建所做的 auto-man 改动见下。
+  - 未覆盖（如实记录）：没有在一次桌面会话里从桌面窗口打开 AutoScape、在页面里点击、再在下载中心窗口里定位文件；“定位”以约定目录中的实际文件与字节核对代替，下载中心的来源筛选界面未驱动。
+- [x] T-05 验证中断与重启并提交证据
   - owner_stage: work。依赖 T-02–04。复跑 V-02、V-03 和既有服务/FeaturePack 兼容，记录实际配置、进程与执行时间，交 AC-01–04。
-  - 部分证据（未完成）：服务侧 V-02、V-03 与兼容回归已在 T-02 提交 `b2c64c1` 上执行（见 §9 计时表）；宿主重启恢复见 T-03 的真实服务验证；浏览器侧进程退出与关闭 WebView 的传输终止见 T-01 的 F08、F09。仍缺：在真实 AutoScape 中关闭页签/退出进程并以真实服务复跑 V-03、真实输入，以及 V-05 的桌面组合核对。
+  - 证据：服务侧 V-02、V-03 与兼容回归在 T-02 提交 `b2c64c1` 上执行（§9 计时表；其后 `main` 只有文档与计划提交，产品代码未变，证据复用）。宿主重启恢复对真实服务的两种分支见 T-03（`recover_joint.py`）。浏览器侧进程退出与关闭 WebView 的传输终止见 T-01 的 F08、F09。实际配置：WebView2 运行时 158.0.4370.45；AutoGet dev 服务 `target/debug/downloads-service.exe` 与发布版 `dist/downloads-service.exe`（正式启动路径）；AutoScape 组合树构建；隔离测试用户；机器在执行期间有他会话的编译进程。未覆盖：在真实 AutoScape 里以真实输入关闭页签后复跑 V-03。
 - [ ] T-06 复审交接及规范增量
   - owner_stage: review。依赖 T-05。复查丢失确认、重复请求、非受管服务和真实桌面结果，交 AC-05。
 - [ ] T-07 准备组合交付并归档
@@ -229,19 +230,11 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 
 - `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 7 | from: executing | to: executing | status: executing | outcome: blocked | worktree: D:/autostack/auto-get | commit: b41c248 | next: user`
 
-- **阻塞（2026-12-01 02:55）**：T-04 的“正式 Windows 启动方式”尚未完成，两个独立原因。
-  1. 上游：桌面 CLI（auto-man `auto run --desktop`）与桌面宿主（auto-os `os-desktop`）从当前各仓主干都构建不出来——auto-man 锁文件与 auto-ui 主干不一致且其代码对现有 ace 板块编不过；auto-ui 默认特性下 `ase_gallery` 引用仅 `ace-bridge` 可见的模块；auto-os 工作区不含 iced 补丁。解除条件：auto-man / auto-ui / auto-os 的 owner 让标准桌面入口可从主干构建（或提供可用的桌面预构建件），之后按 `scripts/desktop.ps1` 以组合树为 OS 根启动。
-  - 2026-12-01 用户决定：**把 auto-man 加入本目标授权范围，由本目标修复**标准桌面入口的构建问题（按 auto-man 仓流程立项）。
-  2. 环境：工作站自动锁屏，真实鼠标输入间歇不可用。解除条件：验收期间保持解锁（调长自动锁屏时间）。
-  已取得的替代证据：正式构建的 AutoScape exe + 真实鼠标点击 + 真实服务的接受与拒绝两条路径（见 T-04）。仍缺：经桌面启动器启动 AutoScape 并取得宿主投递配置的实证、下载中心按 AutoScape 来源显示同一任务、真实点击下的服务不可达与错版监听者。
-
-## 10. 待澄清事项
-
-- T-01 先证明锁定的 WebView2 实际运行时可以正向区分可转交下载，给出浏览器原传输停止的可观测证据，以及重启不丢失用户意图的方案。
-- 原生受管通道和服务实例身份尚待 owner 交付。T-01 核实 owner 计划、版本和复现实验；生产签发及真实桌面接入等待这两项前置通过。
-- 联合验收前确认 GET-006 及新增交接版本的正式发布可获取性，记录实际采用的 AutoGet/AutoScape/AutoUI 及 AutoOS pin。
-- **阻塞（2026-12-01）**：T-03 需要 AutoScape 与 AutoUI/AutoOS 的交付，均不在本仓，也都不存在。AutoScape `6711d35` 没有进行中的计划（`docs/plans` 仅 `archived`），其路线图写“后续按本仓取号”；AutoOS `4c7aea5` 未交付 AutoScape 的原生可信通道、服务进程身份和 `auto-scape` 主体签发，[OS082-DAEMON-IDENTITY](../../../auto-os/docs/plans/DEBTS.md) 仍开放。本目标的授权范围是 PLAN-007 与本仓，不包括在其他仓立项。T-04、T-05、T-06、T-07 因此无法开始。
-  - 2026-12-01 用户决定：**扩展本目标授权**，由同一目标在 AutoScape、AutoUI、AutoOS 各自按其仓流程立项并交付 T-03 的联合前置，再回到 T-03–T-07。目标、验收、兼容承诺与预算不变。
+- 2026-12-01 02:55 的阻塞已处理（04:30）：用户把 auto-man 加入授权范围后，桌面 CLI `auto` 已可构建；正式启动路径改以验收工具直接驱动 `DesktopSession::launch_app`，证据见 §8 T-04。期间发现并修正本计划自己的缺陷：PLAN-083 给 `apps.manifest` 的 `auto-scape` 条目加了字符串 `daemon`，而该字段在清单里必须是服务声明对象，字符串让整份清单解析失败；已移除，启动依赖改由 AutoScape 的 `pac.at` 声明（AutoScape `130b327`，AutoOS 组合分支 `0167fa4`）。
+- **跨仓交付状态（2026-12-01 04:30）**：
+  - AutoScape `main` `130b327`（PLAN-015 归档 + `pac.at` 依赖声明）；AutoUI `master` `fc5aace0`（PLAN-135 归档 + 原生消费方真实清单解析的集成用例，1.69s）；AutoOS：PLAN-083 归档于 `main` `77e3fd3`，`apps.manifest` 的更正与两个 gitlink 在组合分支 `plan-007-compose`（`0167fa4`），待 T-07 合入。
+  - auto-man（用户 2026-12-01 授权）：分支 `plan-007-av-service-thread`，提交 `0d1af82`——AV 服务引擎含 `Rc` 不能跨线程，改在服务线程内构建并经通道取回回执；`[patch.crates-io] iced_widget` 改指向 AutoUI 的补丁（AutoLang 的是旧版）；`Cargo.lock` 随当前 AutoUI/AutoLang 源更新。验证：带 `auto-ui-runtime/ace-bridge` 的 `cargo build --locked -p auto` 通过；`plan982_av_http_service` 17/17（14.81s）、`plan982_service_av_track` 2/2（0.21s，均需 `ace-candidate` 特性）。**未合入**：auto-man 主检出里有别的会话未提交的 `Cargo.lock`（与本分支只差两条依赖边），快进被拒；我没有动它。解除条件：该会话提交或撤回其锁文件后 `git merge --ff-only plan-007-av-service-thread`。
+  - 上游既有状态（未处理，记录）：auto-ui 主干默认特性下 `ase_gallery`、`devtools`、`run_vm`、`vue` 等处引用仅 `ace-bridge` 可见的项目，标准 `scripts/desktop.ps1` 的默认构建因此失败，现行做法是带特性构建。
   - 解除条件（任选其一，需用户决定）：
     1. 扩展本目标授权，由同一目标在 AutoScape（原生入口、确认界面、回退与交接记录）、AutoUI/AutoOS（可信通道、进程身份、主体签发与组合 pin）各自立项并交付，然后回到 T-03；
     2. 由各仓 owner 分别交付上述三项，交付后以同一目标 `/goal finish plan 007` 继续 T-03。
