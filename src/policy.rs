@@ -100,6 +100,16 @@ impl PolicyLoader {
     }
 }
 
+/// Structural check used by hosted startup: the file must be readable and parse
+/// as a policy. Standalone starts keep reading it lazily on each request.
+pub fn validate_policy_file(path: &Path) -> Result<(), PolicyError> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| PolicyError::PolicyUnavailable(e.to_string()))?;
+    serde_json::from_str::<PolicyFile>(&raw)
+        .map_err(|e| PolicyError::PolicyUnavailable(e.to_string()))?;
+    Ok(())
+}
+
 pub fn validate_target_in_scopes(
     caller: &AuthorizedCaller,
     target: &Path,

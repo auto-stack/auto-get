@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod hosting;
 pub mod http_api;
 pub mod policy;
 pub mod service;

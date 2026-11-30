@@ -1,15 +1,72 @@
-// verify-host/src/back/proxy.at — Independent host backend proxy implementation.
+// verify-host/src/back/db.at — Independent host backend proxy implementation.
+//
+// Same service boundary as the Download Center proxy: the address comes only
+// from explicit configuration (no implicit fallback), and the endpoint is
+// verified as `downloads.fpack/1` before any request carrying the host's
+// credential is sent.
 
 fn svc_base() str {
-    let u = Env.get("HOST_DOWNLOADS_SERVICE_URL")
-    if u != "" {
-        return u
+    let own = Env.get("HOST_DOWNLOADS_SERVICE_URL")
+    if own != "" {
+        return own
     }
-    let fallback = Env.get("DOWNLOADS_SERVICE_URL")
-    if fallback != "" {
-        return fallback
+    return Env.get("DOWNLOADS_SERVICE_URL")
+}
+
+fn iface_mark() str {
+    return "\"interface\":\"downloads.fpack/1\""
+}
+
+fn unreachable_mark() str {
+    return "{\"ok\":false,\"error\":\"service_unreachable\""
+}
+
+// A usable address is an explicit loopback origin: http://127.0.0.1:<port>.
+fn svc_base_invalid(u str) bool {
+    let prefix = "http://127.0.0.1:"
+    let n int = u.len()
+    let p int = prefix.len()
+    if n <= p {
+        return true
     }
-    return "http://127.0.0.1:17839"
+    if n - p > 5 {
+        return true
+    }
+    var i int = 0
+    while i < n {
+        if i < p {
+            if u.substr(i, 1) != prefix.substr(i, 1) {
+                return true
+            }
+        } else {
+            if str_find("0123456789", u.substr(i, 1)) < 0 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Returns "" once the configured endpoint answers as the managed service.
+// Any other outcome is a named error, and no request that carries the
+// credential may be sent past it.
+fn service_gate() str {
+    let base = svc_base()
+    if base == "" {
+        return err_json("service_unconfigured", "未配置下载服务地址")
+    }
+    if svc_base_invalid(base) {
+        return err_json("service_address_invalid", "下载服务地址须为 http://127.0.0.1:<port>")
+    }
+    let raw = svc_post("/api/health", "{}")
+    if str_find(raw, unreachable_mark()) == 0 {
+        return raw
+    }
+    if str_find(raw, iface_mark()) < 0 {
+        return err_json("service_mismatch", "目标端点不是 downloads.fpack/1 下载服务")
+    }
+    return ""
 }
 
 fn svc_cred() str {
@@ -147,10 +204,18 @@ fn extract_json_str(raw str, key str) str {
 }
 
 pub fn vh_health() str {
+    let gate = service_gate()
+    if gate != "" {
+        return gate
+    }
     return svc_post("/api/health", "{}")
 }
 
 pub fn vh_list(cursor int, limit int) str {
+    let gate = service_gate()
+    if gate != "" {
+        return gate
+    }
     let cred = svc_cred()
     if cred == "" {
         return err_json("missing_credential", "未配置宿主凭据")
@@ -160,6 +225,10 @@ pub fn vh_list(cursor int, limit int) str {
 }
 
 pub fn vh_submit(request_id str, url str, filename str) str {
+    let gate = service_gate()
+    if gate != "" {
+        return gate
+    }
     let cred = svc_cred()
     if cred == "" {
         return err_json("missing_credential", "未配置宿主凭据")
@@ -180,6 +249,10 @@ pub fn vh_submit(request_id str, url str, filename str) str {
 }
 
 pub fn vh_action(task_id str, action str) str {
+    let gate = service_gate()
+    if gate != "" {
+        return gate
+    }
     let cred = svc_cred()
     if cred == "" {
         return err_json("missing_credential", "未配置宿主凭据")
@@ -212,6 +285,10 @@ pub fn vh_action(task_id str, action str) str {
 }
 
 pub fn vh_open_dir(task_id str) str {
+    let gate = service_gate()
+    if gate != "" {
+        return gate
+    }
     let cred = svc_cred()
     if cred == "" {
         return err_json("missing_credential", "未配置宿主凭据")

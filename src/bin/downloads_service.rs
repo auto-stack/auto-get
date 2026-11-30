@@ -1,3 +1,4 @@
+use download_core::hosting::{self, HostedConfig};
 use download_core::http_api::serve;
 use download_core::policy::PolicyLoader;
 use download_core::service::DownloadService;
@@ -18,8 +19,22 @@ struct Config {
     port_file: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Config, String> {
-    let mut args = env::args().skip(1);
+impl Config {
+    /// A hosted instance takes the scheduler defaults and reports its port
+    /// only through the listener: the host already knows it.
+    fn from_hosted(hosted: HostedConfig) -> Self {
+        Self {
+            data_dir: hosted.data_dir,
+            policy_path: hosted.policy_path,
+            bind: hosted.bind,
+            max_global: 4,
+            max_per_origin: 2,
+            port_file: None,
+        }
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut data_dir = None;
     let mut policy_path = None;
     let mut bind = "127.0.0.1:0".to_owned();
@@ -27,8 +42,9 @@ fn parse_args() -> Result<Config, String> {
     let mut max_per_origin = 2usize;
     let mut port_file = None;
 
+    let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        match arg {
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(
                     args.next().ok_or("--data-dir requires a path")?,
@@ -40,7 +56,7 @@ fn parse_args() -> Result<Config, String> {
                 ));
             }
             "--bind" => {
-                bind = args.next().ok_or("--bind requires addr:port")?;
+                bind = args.next().ok_or("--bind requires addr:port")?.to_owned();
             }
             "--max-global" => {
                 let raw = args.next().ok_or("--max-global requires a number")?;
@@ -69,9 +85,22 @@ fn parse_args() -> Result<Config, String> {
     })
 }
 
+/// Hosted mode when the environment opts in; otherwise the standalone CLI.
+/// Both rejection families exit 2 before any lock, database or listener.
+fn resolve_config(args: &[String]) -> Result<Config, String> {
+    let lookup = |key: &str| env::var(key).ok();
+    if hosting::hosted_requested(&lookup) {
+        let hosted = hosting::parse_hosted(args, &lookup)
+            .map_err(|e| format!("hosted config rejected: {e}"))?;
+        return Ok(Config::from_hosted(hosted));
+    }
+    parse_args(args)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cfg = match parse_args() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cfg = match resolve_config(&args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("downloads-service: {e}");
