@@ -1960,7 +1960,6 @@ class HandoffTests(ServiceTestCase):
         self.assertFalse(replay["created"])
         self.assertEqual(replay["handoff"]["task_id"], body["handoff"]["task_id"])
 
-
     def test_handoff_confirm_refuses_a_taken_task_key_by_name(self):
         # A plain submit may already use the key `handoff:<id>`: confirm must
         # refuse by name, keep the intent unconfirmed and never create a task.
