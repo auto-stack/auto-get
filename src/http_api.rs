@@ -1,5 +1,8 @@
 use crate::publish::{ChecksumAlgorithm, ExpectedChecksum};
-use crate::service::{DownloadService, ServiceError, SubmitParams};
+use crate::service::{
+    DEFAULT_HANDOFF_TTL_MS, DownloadService, HandoffError, HandoffParams, ServiceError,
+    SubmitParams, HANDOFF_PROTOCOL,
+};
 use crate::store::TaskState;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -61,6 +64,10 @@ struct Envelope {
     limit: Option<usize>,
     #[serde(default)]
     checksum: Option<Value>,
+    #[serde(default)]
+    handoff_id: Option<String>,
+    #[serde(default)]
+    known_size: Option<u64>,
 }
 
 fn parse_scope(scope: Option<&str>) -> Result<bool, ServiceError> {
@@ -189,7 +196,13 @@ async fn handle_connection(
             json!({
                 "status": "ok",
                 "interface": INTERFACE_VERSION,
-                "capabilities": { "checksum_algorithms": CHECKSUM_ALGORITHMS },
+                "capabilities": {
+                    "checksum_algorithms": CHECKSUM_ALGORITHMS,
+                    "handoff": {
+                        "protocol": HANDOFF_PROTOCOL,
+                        "prepare_ttl_ms": DEFAULT_HANDOFF_TTL_MS,
+                    },
+                },
             }),
         )
         .await?;
@@ -239,6 +252,10 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
         "/api/cancel" => "cancel",
         "/api/retry" => "retry",
         "/api/receipt" => "receipt",
+        "/api/handoff/prepare" => "handoff_prepare",
+        "/api/handoff/confirm" => "handoff_confirm",
+        "/api/handoff/get" => "handoff_get",
+        "/api/handoff/abandon" => "handoff_abandon",
         _ => return (404, json!({"error": "not_found"})),
     };
 
@@ -387,6 +404,71 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
                 Err(e) => map_error(e),
             }
         }
+        // Browser handoff. Intents are scoped to (principal, handoff_id); the
+        // caller's global rights never reach another principal's intent.
+        "handoff_prepare" => {
+            let (Some(handoff_id), Some(url), Some(target)) = (env.handoff_id, env.url, env.target)
+            else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "handoff_id, url, and target are required"}),
+                );
+            };
+            match service.handoff_prepare(
+                &caller,
+                HandoffParams {
+                    handoff_id,
+                    url,
+                    destination: PathBuf::from(target),
+                    known_size: env.known_size,
+                },
+            ) {
+                Ok((view, created)) => (
+                    200,
+                    json!({"ok": true, "created": created, "handoff": view}),
+                ),
+                Err(e) => map_error(e),
+            }
+        }
+        "handoff_confirm" => {
+            let Some(handoff_id) = env.handoff_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "handoff_id is required"}),
+                );
+            };
+            match service.handoff_confirm(&caller, &handoff_id) {
+                Ok((view, created)) => (
+                    200,
+                    json!({"ok": true, "created": created, "handoff": view}),
+                ),
+                Err(e) => map_error(e),
+            }
+        }
+        "handoff_get" => {
+            let Some(handoff_id) = env.handoff_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "handoff_id is required"}),
+                );
+            };
+            match service.handoff_get(&caller, &handoff_id) {
+                Ok(view) => (200, json!({"ok": true, "handoff": view})),
+                Err(e) => map_error(e),
+            }
+        }
+        "handoff_abandon" => {
+            let Some(handoff_id) = env.handoff_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "handoff_id is required"}),
+                );
+            };
+            match service.handoff_abandon(&caller, &handoff_id) {
+                Ok(view) => (200, json!({"ok": true, "handoff": view})),
+                Err(e) => map_error(e),
+            }
+        }
         _ => (404, json!({"error": "not_found"})),
     }
 }
@@ -402,6 +484,24 @@ fn map_error(error: ServiceError) -> (u16, Value) {
         ServiceError::NotFound => (404, json!({"error": "not_found"})),
         ServiceError::Conflict(msg) => (409, json!({"error": "conflict", "message": msg})),
         ServiceError::Internal(msg) => (500, json!({"error": "internal", "message": msg})),
+        ServiceError::Handoff(HandoffError::NotFound) => {
+            (404, json!({"error": "handoff_not_found"}))
+        }
+        ServiceError::Handoff(HandoffError::Conflict) => (
+            409,
+            json!({"error": "handoff_conflict", "message": "handoff_id already prepared with different parameters"}),
+        ),
+        ServiceError::Handoff(HandoffError::Closed(reason)) => (
+            409,
+            json!({
+                "error": if reason == "expired" { "handoff_expired" } else { "handoff_abandoned" },
+                "reason": reason,
+            }),
+        ),
+        ServiceError::Handoff(HandoffError::AlreadyConfirmed) => (
+            409,
+            json!({"error": "handoff_confirmed", "message": "the task already exists; cancel the task instead"}),
+        ),
     }
 }
 

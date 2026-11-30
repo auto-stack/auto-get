@@ -2,7 +2,7 @@ use crate::publish::{link_no_clobber, resolve_pending_publish, PublishOutcome};
 use crate::publish::{ExpectedChecksum, FileIdentity, PublishIntent};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -160,6 +160,11 @@ pub enum StoreError {
     NotFound,
     StaleVersion,
     IdempotencyConflict,
+    /// The intent exists but can no longer be taken over; the string is why
+    /// (`expired` or `caller`).
+    HandoffClosed(String),
+    /// The intent already produced its task; it ends through that task instead.
+    HandoffConfirmed,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -277,6 +282,19 @@ impl TaskStore {
                 version INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS handoffs (
+                owner_principal TEXT NOT NULL,
+                handoff_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                input TEXT NOT NULL,
+                state TEXT NOT NULL,
+                abandon_reason TEXT NULL,
+                task_id TEXT NULL,
+                known_size INTEGER NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (owner_principal, handoff_id)
+            );
             CREATE TABLE IF NOT EXISTS segments (
                 task_id TEXT NOT NULL,
                 gen INTEGER NOT NULL,
@@ -383,8 +401,22 @@ impl TaskStore {
         }
 
         let task_id = random_id("tsk_");
-        let now = now_unix_ms();
         let tx = self.conn.transaction()?;
+        Self::insert_new_task(&tx, &input, &task_id)?;
+        tx.commit()?;
+        let task = self
+            .get_task_internal(&task_id)?
+            .ok_or(StoreError::NotFound)?;
+        Ok((task, true))
+    }
+
+    /// Insert a queued task and its `submit` receipt inside `tx`.
+    fn insert_new_task(
+        tx: &rusqlite::Transaction<'_>,
+        input: &NewTaskInput,
+        task_id: &str,
+    ) -> Result<(), StoreError> {
+        let now = now_unix_ms();
         tx.execute(
             "INSERT INTO tasks (
                 task_id, owner_principal, source_app_id, request_id, request_fingerprint,
@@ -421,11 +453,7 @@ impl TaskStore {
                 now
             ],
         )?;
-        tx.commit()?;
-        let task = self
-            .get_task_internal(&task_id)?
-            .ok_or(StoreError::NotFound)?;
-        Ok((task, true))
+        Ok(())
     }
 
     pub fn get_task_internal(&self, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
@@ -1203,6 +1231,249 @@ impl TaskStore {
     }
 }
 
+/// Lifecycle of one browser handoff intent (PLAN-007). A prepared intent is
+/// not a task: lists and the scheduler never see it until `confirm_handoff`
+/// creates its single task in the same transaction that marks it confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffState {
+    Prepared,
+    Confirmed,
+    Abandoned,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffRecord {
+    pub owner_principal: String,
+    pub handoff_id: String,
+    pub state: HandoffState,
+    /// `Some("expired")` or `Some("caller")` once abandoned.
+    pub abandon_reason: Option<String>,
+    pub task_id: Option<String>,
+    /// Size the browser reported for the candidate, when it knew one.
+    pub known_size: Option<u64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Everything a later confirm needs to create the task, stored at prepare.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffInput {
+    pub source_app_id: String,
+    pub request_fingerprint: String,
+    pub source_ref: String,
+    pub origin_key: String,
+    pub managed_target: String,
+    pub checksum_algo: Option<String>,
+    pub checksum_value: Option<String>,
+}
+
+const HANDOFF_COLUMNS: &str = "owner_principal, handoff_id, fingerprint, input, state, abandon_reason, task_id, known_size, created_at, updated_at";
+
+fn json_db_error(error: serde_json::Error) -> StoreError {
+    StoreError::Db(rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
+/// Second `impl TaskStore` block: browser handoff intents.
+impl TaskStore {
+    fn row_to_handoff(row: &rusqlite::Row<'_>) -> rusqlite::Result<HandoffRecord> {
+        let state = match row.get::<_, String>(4)?.as_str() {
+            "confirmed" => HandoffState::Confirmed,
+            "abandoned" => HandoffState::Abandoned,
+            _ => HandoffState::Prepared,
+        };
+        Ok(HandoffRecord {
+            owner_principal: row.get(0)?,
+            handoff_id: row.get(1)?,
+            state,
+            abandon_reason: row.get(5)?,
+            task_id: row.get(6)?,
+            known_size: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+        })
+    }
+
+    /// Persist an intent. Replaying the same key with the same parameters
+    /// returns the existing record whatever its state; different parameters
+    /// are a conflict.
+    pub fn prepare_handoff(
+        &mut self,
+        owner_principal: &str,
+        handoff_id: &str,
+        fingerprint: &str,
+        known_size: Option<u64>,
+        input: HandoffInput,
+    ) -> Result<(HandoffRecord, bool), StoreError> {
+        if let Some(existing) = self.get_handoff(owner_principal, handoff_id)? {
+            let stored: String = self.conn.query_row(
+                "SELECT fingerprint FROM handoffs WHERE owner_principal = ?1 AND handoff_id = ?2",
+                params![owner_principal, handoff_id],
+                |row| row.get(0),
+            )?;
+            if stored != fingerprint {
+                return Err(StoreError::IdempotencyConflict);
+            }
+            return Ok((existing, false));
+        }
+        let now = now_unix_ms();
+        self.conn.execute(
+            "INSERT INTO handoffs (
+                owner_principal, handoff_id, fingerprint, input, state,
+                abandon_reason, task_id, known_size, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 'prepared', NULL, NULL, ?5, ?6, ?6)",
+            params![
+                owner_principal,
+                handoff_id,
+                fingerprint,
+                serde_json::to_string(&input).map_err(json_db_error)?,
+                known_size.map(|v| v as i64),
+                now,
+            ],
+        )?;
+        Ok((
+            self.get_handoff(owner_principal, handoff_id)?
+                .ok_or(StoreError::NotFound)?,
+            true,
+        ))
+    }
+
+    pub fn get_handoff(
+        &self,
+        owner_principal: &str,
+        handoff_id: &str,
+    ) -> Result<Option<HandoffRecord>, StoreError> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {HANDOFF_COLUMNS} FROM handoffs
+                     WHERE owner_principal = ?1 AND handoff_id = ?2"
+                ),
+                params![owner_principal, handoff_id],
+                Self::row_to_handoff,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn set_handoff_state(
+        tx: &rusqlite::Transaction<'_>,
+        owner_principal: &str,
+        handoff_id: &str,
+        state: &str,
+        reason: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "UPDATE handoffs
+             SET state = ?3, abandon_reason = ?4, task_id = COALESCE(?5, task_id), updated_at = ?6
+             WHERE owner_principal = ?1 AND handoff_id = ?2",
+            params![
+                owner_principal,
+                handoff_id,
+                state,
+                reason,
+                task_id,
+                now_unix_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Close an intent that never produced a task (idempotent). The service
+    /// holds its store lock across read-then-write callers, so this cannot
+    /// interleave with a confirm.
+    pub fn abandon_handoff(
+        &mut self,
+        owner_principal: &str,
+        handoff_id: &str,
+        reason: &str,
+    ) -> Result<HandoffRecord, StoreError> {
+        let record = self
+            .get_handoff(owner_principal, handoff_id)?
+            .ok_or(StoreError::NotFound)?;
+        match record.state {
+            HandoffState::Abandoned => Ok(record),
+            HandoffState::Confirmed => Err(StoreError::HandoffConfirmed),
+            HandoffState::Prepared => {
+                let tx = self.conn.transaction()?;
+                Self::set_handoff_state(&tx, owner_principal, handoff_id, "abandoned", Some(reason), None)?;
+                tx.commit()?;
+                self.get_handoff(owner_principal, handoff_id)?
+                    .ok_or(StoreError::NotFound)
+            }
+        }
+    }
+
+    /// Create the one task of an intent and mark it confirmed in the same
+    /// transaction. A replay returns the first result; a closed intent is a
+    /// named rejection and never creates a task.
+    pub fn confirm_handoff(
+        &mut self,
+        owner_principal: &str,
+        handoff_id: &str,
+    ) -> Result<(HandoffRecord, Option<TaskRecord>), StoreError> {
+        let record = self
+            .get_handoff(owner_principal, handoff_id)?
+            .ok_or(StoreError::NotFound)?;
+        match record.state {
+            HandoffState::Abandoned => Err(StoreError::HandoffClosed(
+                record.abandon_reason.unwrap_or_else(|| "caller".to_owned()),
+            )),
+            HandoffState::Confirmed => {
+                let task = record.task_id.as_deref().map(|id| self.get_task_internal(id)).transpose()?.flatten();
+                Ok((record, task))
+            }
+            HandoffState::Prepared => {
+                let raw: String = self.conn.query_row(
+                    "SELECT input FROM handoffs WHERE owner_principal = ?1 AND handoff_id = ?2",
+                    params![owner_principal, handoff_id],
+                    |row| row.get(0),
+                )?;
+                let input: HandoffInput = serde_json::from_str(&raw).map_err(|e| {
+                    StoreError::Db(rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    ))
+                })?;
+                let checksum = match (input.checksum_algo, input.checksum_value) {
+                    (Some(algorithm), Some(value)) => {
+                        Some(ExpectedChecksum::parse(&algorithm, &value).map_err(|_| {
+                            StoreError::Db(rusqlite::Error::InvalidQuery)
+                        })?)
+                    }
+                    _ => None,
+                };
+                let task_id = random_id("tsk_");
+                let tx = self.conn.transaction()?;
+                Self::insert_new_task(
+                    &tx,
+                    &NewTaskInput {
+                        owner_principal: owner_principal.to_owned(),
+                        source_app_id: input.source_app_id,
+                        request_id: format!("handoff:{handoff_id}"),
+                        request_fingerprint: input.request_fingerprint,
+                        source_type: "http".to_owned(),
+                        source_ref: input.source_ref,
+                        origin_key: input.origin_key,
+                        managed_target: input.managed_target,
+                        checksum,
+                    },
+                    &task_id,
+                )?;
+                Self::set_handoff_state(&tx, owner_principal, handoff_id, "confirmed", None, Some(&task_id))?;
+                tx.commit()?;
+                let task = self.get_task_internal(&task_id)?;
+                let record = self
+                    .get_handoff(owner_principal, handoff_id)?
+                    .ok_or(StoreError::NotFound)?;
+                Ok((record, task))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1848,5 +2119,130 @@ mod tests {
         assert_eq!(sources[0].completed_count, 1);
         assert_eq!(sources[1].source_app_id, "reader");
         assert_eq!(sources[1].failed_count, 1);
+    }
+
+    fn handoff_input(url: &str, target: &str) -> HandoffInput {
+        HandoffInput {
+            source_app_id: "autoscape".to_owned(),
+            request_fingerprint: format!("{url}|{target}"),
+            source_ref: url.to_owned(),
+            origin_key: "https://example.invalid".to_owned(),
+            managed_target: target.to_owned(),
+            checksum_algo: None,
+            checksum_value: None,
+        }
+    }
+
+    #[test]
+    fn handoff_confirm_is_transactional_idempotent_and_principal_scoped() {
+        let dir = tempdir().unwrap();
+        let mut store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
+        let input = handoff_input("https://example.invalid/a.bin", "C:/tmp/a.bin");
+
+        // Prepare alone never creates a task.
+        let (record, created) = store
+            .prepare_handoff("auto-scape", "h1", "fp", Some(42), input.clone())
+            .unwrap();
+        assert!(created);
+        assert_eq!(record.state, HandoffState::Prepared);
+        assert_eq!(record.known_size, Some(42));
+        assert!(store.list_tasks("auto-scape", None, 0, 10).unwrap().0.is_empty());
+
+        // Same key, same parameters replays; different parameters conflict.
+        let (replay, created) = store
+            .prepare_handoff("auto-scape", "h1", "fp", Some(42), input.clone())
+            .unwrap();
+        assert!(!created);
+        assert_eq!(replay.state, HandoffState::Prepared);
+        assert!(matches!(
+            store.prepare_handoff("auto-scape", "h1", "other", None, input.clone()),
+            Err(StoreError::IdempotencyConflict)
+        ));
+
+        // Confirm creates exactly one task, tied back to the intent.
+        let (record, task) = store.confirm_handoff("auto-scape", "h1").unwrap();
+        assert_eq!(record.state, HandoffState::Confirmed);
+        let task = task.unwrap();
+        assert_eq!(record.task_id.as_deref(), Some(task.task_id.as_str()));
+        assert_eq!(task.owner_principal, "auto-scape");
+        assert_eq!(task.source_app_id, "autoscape");
+        assert_eq!(task.request_id, "handoff:h1");
+        assert_eq!(task.state, TaskState::Queued);
+        assert_eq!(store.list_tasks("auto-scape", None, 0, 10).unwrap().0.len(), 1);
+        let (replay, replay_task) = store.confirm_handoff("auto-scape", "h1").unwrap();
+        assert_eq!(replay.task_id.as_deref(), Some(task.task_id.as_str()));
+        assert_eq!(replay_task.unwrap().task_id, task.task_id);
+        assert_eq!(store.list_tasks("auto-scape", None, 0, 10).unwrap().0.len(), 1);
+        assert!(matches!(
+            store.abandon_handoff("auto-scape", "h1", "caller"),
+            Err(StoreError::HandoffConfirmed)
+        ));
+
+        // Another principal cannot see or take over the intent.
+        assert!(store.get_handoff("other", "h1").unwrap().is_none());
+        assert!(matches!(
+            store.confirm_handoff("other", "h1"),
+            Err(StoreError::NotFound)
+        ));
+
+        // Abandoned intents refuse a late confirm and never create a task.
+        store
+            .prepare_handoff("auto-scape", "h2", "fp", None, input)
+            .unwrap();
+        let closed = store.abandon_handoff("auto-scape", "h2", "caller").unwrap();
+        assert_eq!(closed.state, HandoffState::Abandoned);
+        assert_eq!(closed.abandon_reason.as_deref(), Some("caller"));
+        assert!(matches!(
+            store.confirm_handoff("auto-scape", "h2"),
+            Err(StoreError::HandoffClosed(reason)) if reason == "caller"
+        ));
+        assert_eq!(store.list_tasks("auto-scape", None, 0, 10).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn handoff_table_is_created_for_databases_from_earlier_plans() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL UNIQUE,
+                    owner_principal TEXT NOT NULL,
+                    source_app_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    request_fingerprint TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    source_ref TEXT NOT NULL,
+                    origin_key TEXT NOT NULL,
+                    managed_target TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    bytes_written INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NULL,
+                    etag TEXT NULL,
+                    part_path TEXT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    error_code TEXT NULL,
+                    error_message TEXT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(owner_principal, request_id)
+                );",
+            )
+            .unwrap();
+        }
+        let mut store = TaskStore::open(&db).unwrap();
+        let (record, _) = store
+            .prepare_handoff("auto-scape", "h1", "fp", None, handoff_input("https://e.invalid/b.bin", "C:/tmp/b.bin"))
+            .unwrap();
+        assert_eq!(record.state, HandoffState::Prepared);
+        // Reopening keeps the intent.
+        drop(store);
+        let store = TaskStore::open(&db).unwrap();
+        assert_eq!(
+            store.get_handoff("auto-scape", "h1").unwrap().unwrap().state,
+            HandoffState::Prepared
+        );
     }
 }

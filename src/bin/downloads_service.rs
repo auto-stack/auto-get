@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 
 struct Config {
@@ -19,6 +20,8 @@ struct Config {
     max_per_origin: usize,
     port_file: Option<PathBuf>,
     limits: TransferLimits,
+    /// Test-only override; production keeps the service default.
+    handoff_ttl_ms: Option<i64>,
 }
 
 impl Config {
@@ -33,6 +36,7 @@ impl Config {
             max_per_origin: 2,
             port_file: None,
             limits: TransferLimits::default(),
+            handoff_ttl_ms: None,
         }
     }
 }
@@ -45,6 +49,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut max_per_origin = 2usize;
     let mut port_file = None;
     let mut limits = TransferLimits::default();
+    let mut handoff_ttl_ms = None;
 
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -100,6 +105,12 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                 limits.max_requests_origin =
                     raw.parse().map_err(|_| "invalid --max-requests-origin")?;
             }
+            "--handoff-ttl-ms" => {
+                let raw = args
+                    .next()
+                    .ok_or("--handoff-ttl-ms requires a number of milliseconds")?;
+                handoff_ttl_ms = Some(raw.parse().map_err(|_| "invalid --handoff-ttl-ms")?);
+            }
             other => return Err(format!("unexpected argument: {other}")),
         }
     }
@@ -112,6 +123,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
         max_per_origin,
         port_file,
         limits,
+        handoff_ttl_ms,
     })
 }
 
@@ -167,6 +179,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    let mut service = service;
+    if let Some(ttl_ms) = cfg.handoff_ttl_ms {
+        if let Some(inner) = Arc::get_mut(&mut service) {
+            inner.set_handoff_ttl_ms(ttl_ms);
+        }
+    }
 
     let listener = match TcpListener::bind(&cfg.bind).await {
         Ok(l) => l,

@@ -6,10 +6,11 @@ use crate::policy::{validate_target_in_scopes, AuthorizedCaller, PolicyError, Po
 use crate::publish::{publish_staged, ExpectedChecksum, PublishIntent, PublishOutcome};
 use crate::segments::{self, staging_root, OriginBudget, Probe, SegmentSet, TransferLimits};
 use crate::store::{
-    NewTaskInput, ReceiptRecord, SegmentRecord, SourceAppSummary, StoreError, TaskQueryFilter,
-    TaskRecord, TaskState, TaskStore,
+    HandoffInput, HandoffState, NewTaskInput, ReceiptRecord, SegmentRecord, SourceAppSummary,
+    StoreError, TaskQueryFilter, TaskRecord, TaskState, TaskStore,
 };
 use crate::Source;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -31,6 +32,7 @@ pub enum ServiceError {
     NotFound,
     Conflict(String),
     Internal(String),
+    Handoff(HandoffError),
 }
 
 impl From<PolicyError> for ServiceError {
@@ -50,6 +52,10 @@ impl From<StoreError> for ServiceError {
                 Self::Conflict("request_id already used with different parameters".to_owned())
             }
             StoreError::StaleVersion => Self::Conflict("stale task version".to_owned()),
+            StoreError::HandoffClosed(reason) => {
+                Self::Handoff(HandoffError::Closed(reason))
+            }
+            StoreError::HandoffConfirmed => Self::Handoff(HandoffError::AlreadyConfirmed),
             StoreError::Db(e) => Self::Internal(e.to_string()),
         }
     }
@@ -71,6 +77,7 @@ pub struct DownloadService {
     active: Mutex<HashMap<String, ActiveWorker>>,
     limits: TransferLimits,
     budget: Arc<OriginBudget>,
+    handoff_ttl_ms: i64,
 }
 
 enum Resumed {
@@ -162,6 +169,7 @@ impl DownloadService {
             active: Mutex::new(HashMap::new()),
             limits,
             budget,
+            handoff_ttl_ms: DEFAULT_HANDOFF_TTL_MS,
         });
         Ok(svc)
     }
@@ -1150,5 +1158,253 @@ impl DownloadService {
         store
             .get_latest_receipt_by_task(task_id, Some(&task.owner_principal))?
             .ok_or(ServiceError::NotFound)
+    }
+}
+
+/// Browser handoff protocol (PLAN-007), advertised on `/api/health` and
+/// repeated in every handoff reply so a host can tell which contract answered.
+pub const HANDOFF_PROTOCOL: &str = "autoscape.handoff/1";
+/// A prepared intent may be confirmed within this window, counted from its prepare.
+pub const DEFAULT_HANDOFF_TTL_MS: i64 = 10 * 60 * 1000;
+/// Longest handoff id a host may mint.
+const MAX_HANDOFF_ID_CHARS: usize = 128;
+
+pub struct HandoffParams {
+    pub handoff_id: String,
+    pub url: String,
+    pub destination: PathBuf,
+    /// Size the browser reported for the candidate, when it knew one.
+    pub known_size: Option<u64>,
+}
+
+/// Named rejections of the handoff calls. A closed intent is never reopened.
+#[derive(Debug)]
+pub enum HandoffError {
+    /// Unknown id, or one that belongs to another principal.
+    NotFound,
+    /// Same id prepared with different url or target.
+    Conflict,
+    /// The confirmation window elapsed or the caller abandoned it.
+    Closed(String),
+    /// `abandon` on an intent that already produced its task.
+    AlreadyConfirmed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffView {
+    pub protocol: &'static str,
+    pub handoff_id: String,
+    pub state: HandoffState,
+    pub abandon_reason: Option<String>,
+    pub task_id: Option<String>,
+    pub known_size: Option<u64>,
+    /// Set while prepared: the wall-clock instant after which confirm is refused.
+    pub expires_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskRecord>,
+}
+
+/// A host-minted id: printable, unpadded, bounded. The service never parses it.
+fn validate_handoff_id(handoff_id: &str) -> Result<(), ServiceError> {
+    let valid = !handoff_id.is_empty()
+        && handoff_id.len() <= MAX_HANDOFF_ID_CHARS
+        && handoff_id.trim() == handoff_id
+        && handoff_id.chars().all(|c| c.is_ascii_graphic());
+    if valid {
+        Ok(())
+    } else {
+        Err(ServiceError::InvalidRequest(format!(
+            "handoff_id must be 1..={MAX_HANDOFF_ID_CHARS} printable ASCII characters without padding"
+        )))
+    }
+}
+
+/// Same bytes as the submit fingerprint of a request without a checksum.
+fn handoff_fingerprint(url: &str, managed_target: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(managed_target.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Second `impl DownloadService` block: browser handoff intents.
+impl DownloadService {
+    pub fn set_handoff_ttl_ms(&mut self, ttl_ms: i64) {
+        self.handoff_ttl_ms = ttl_ms.max(0);
+    }
+
+    /// Close an intent whose confirmation window elapsed. Callers hold the
+    /// store lock, so this cannot race a confirm of the same id.
+    fn settle_expiry(
+        store: &mut TaskStore,
+        record: crate::store::HandoffRecord,
+        ttl_ms: i64,
+    ) -> Result<crate::store::HandoffRecord, ServiceError> {
+        let expired = record.state == HandoffState::Prepared
+            && crate::store::now_unix_ms().saturating_sub(record.created_at) > ttl_ms;
+        if !expired {
+            return Ok(record);
+        }
+        store
+            .abandon_handoff(&record.owner_principal, &record.handoff_id, "expired")
+            .map_err(handoff_store_error)
+    }
+
+    fn handoff_view(
+        store: &TaskStore,
+        record: crate::store::HandoffRecord,
+        ttl_ms: i64,
+    ) -> Result<HandoffView, ServiceError> {
+        let task = match &record.task_id {
+            Some(task_id) => Some(
+                store
+                    .get_task_internal(task_id)
+                    .map_err(ServiceError::from)?
+                    .ok_or(ServiceError::NotFound)?,
+            ),
+            None => None,
+        };
+        Ok(HandoffView {
+            protocol: HANDOFF_PROTOCOL,
+            handoff_id: record.handoff_id.clone(),
+            state: record.state,
+            abandon_reason: record.abandon_reason.clone(),
+            task_id: record.task_id.clone(),
+            known_size: record.known_size,
+            expires_at_ms: (record.state == HandoffState::Prepared)
+                .then(|| record.created_at + ttl_ms),
+            task,
+        })
+    }
+
+    fn load_handoff(
+        store: &mut TaskStore,
+        caller: &AuthorizedCaller,
+        handoff_id: &str,
+        ttl_ms: i64,
+    ) -> Result<crate::store::HandoffRecord, ServiceError> {
+        let record = store
+            .get_handoff(&caller.principal, handoff_id)
+            .map_err(ServiceError::from)?
+            .ok_or(ServiceError::Handoff(HandoffError::NotFound))?;
+        Self::settle_expiry(store, record, ttl_ms)
+    }
+
+    /// Validate and persist an intent. Nothing is scheduled and no byte moves
+    /// until the host confirms.
+    pub fn handoff_prepare(
+        self: &Arc<Self>,
+        caller: &AuthorizedCaller,
+        params: HandoffParams,
+    ) -> Result<(HandoffView, bool), ServiceError> {
+        validate_handoff_id(&params.handoff_id)?;
+        let source =
+            Source::parse(&params.url).map_err(|e| ServiceError::InvalidRequest(e.to_owned()))?;
+        let managed = validate_target_in_scopes(caller, &params.destination)?;
+        let managed_str = managed.to_string_lossy().into_owned();
+        let mut store = self.store.lock().expect("store lock");
+        let (record, created) = store
+            .prepare_handoff(
+                &caller.principal,
+                &params.handoff_id,
+                &handoff_fingerprint(source.as_str(), &managed_str),
+                params.known_size,
+                HandoffInput {
+                    source_app_id: caller.source_app_id.clone(),
+                    request_fingerprint: handoff_fingerprint(source.as_str(), &managed_str),
+                    source_ref: source.as_str().to_owned(),
+                    origin_key: source.origin_key(),
+                    managed_target: managed_str,
+                    checksum_algo: None,
+                    checksum_value: None,
+                },
+            )
+            .map_err(|e| match e {
+                StoreError::IdempotencyConflict => ServiceError::Handoff(HandoffError::Conflict),
+                other => ServiceError::from(other),
+            })?;
+        let ttl = self.handoff_ttl_ms;
+        let record = Self::settle_expiry(&mut store, record, ttl)?;
+        let view = Self::handoff_view(&store, record, ttl)?;
+        Ok((view, created))
+    }
+
+    /// Create the intent's single task. Replays return that task.
+    pub fn handoff_confirm(
+        self: &Arc<Self>,
+        caller: &AuthorizedCaller,
+        handoff_id: &str,
+    ) -> Result<(HandoffView, bool), ServiceError> {
+        let ttl = self.handoff_ttl_ms;
+        let (view, created) = {
+            let mut store = self.store.lock().expect("store lock");
+            let before = Self::load_handoff(&mut store, caller, handoff_id, ttl)?;
+            let (record, _task) = store
+                .confirm_handoff(&caller.principal, handoff_id)
+                .map_err(handoff_store_error)?;
+            let created = before.state == HandoffState::Prepared;
+            (Self::handoff_view(&store, record, ttl)?, created)
+        };
+        if created {
+            self.schedule_pending();
+        }
+        Ok((view, created))
+    }
+
+    pub fn handoff_get(
+        &self,
+        caller: &AuthorizedCaller,
+        handoff_id: &str,
+    ) -> Result<HandoffView, ServiceError> {
+        let ttl = self.handoff_ttl_ms;
+        let mut store = self.store.lock().expect("store lock");
+        let record = Self::load_handoff(&mut store, caller, handoff_id, ttl)?;
+        Self::handoff_view(&store, record, ttl)
+    }
+
+    pub fn handoff_abandon(
+        &self,
+        caller: &AuthorizedCaller,
+        handoff_id: &str,
+    ) -> Result<HandoffView, ServiceError> {
+        let ttl = self.handoff_ttl_ms;
+        let mut store = self.store.lock().expect("store lock");
+        Self::load_handoff(&mut store, caller, handoff_id, ttl)?;
+        let record = store
+            .abandon_handoff(&caller.principal, handoff_id, "caller")
+            .map_err(handoff_store_error)?;
+        Self::handoff_view(&store, record, ttl)
+    }
+}
+
+fn handoff_store_error(error: StoreError) -> ServiceError {
+    match error {
+        StoreError::NotFound => ServiceError::Handoff(HandoffError::NotFound),
+        StoreError::HandoffClosed(reason) => ServiceError::Handoff(HandoffError::Closed(reason)),
+        StoreError::HandoffConfirmed => ServiceError::Handoff(HandoffError::AlreadyConfirmed),
+        other => ServiceError::from(other),
+    }
+}
+
+#[cfg(test)]
+mod handoff_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn production_handoff_window_and_protocol_name_are_fixed() {
+        assert_eq!(HANDOFF_PROTOCOL, "autoscape.handoff/1");
+        assert_eq!(DEFAULT_HANDOFF_TTL_MS, 10 * 60 * 1000);
+        // The health reply and the service agree on what a host may expect.
+        let dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
+        let policy = dir.path().join("policy.json");
+        std::fs::write(&policy, br#"{"entries":[]}"#).unwrap();
+        let service = DownloadService::new(store, PolicyLoader::new(policy), 1, 1).unwrap();
+        let mut service = service;
+        let inner = Arc::get_mut(&mut service).unwrap();
+        assert_eq!(inner.handoff_ttl_ms, DEFAULT_HANDOFF_TTL_MS);
+        inner.set_handoff_ttl_ms(-5);
+        assert_eq!(inner.handoff_ttl_ms, 0);
     }
 }

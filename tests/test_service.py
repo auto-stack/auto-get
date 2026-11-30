@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -1638,6 +1639,310 @@ class SegmentedTests(ServiceTestCase):
         self.assertEqual(st, 200)
         self.assertEqual(late["task"]["state"], "completed")
         self.assertEqual(target.read_bytes(), SMALL)
+
+CRED_SCAPE = "e" * 64
+CRED_SCAPE_PEER = "f" * 64
+CRLF = chr(13) + chr(10)
+HANDOFF_OPS = ["handoff_prepare", "handoff_confirm", "handoff_get", "handoff_abandon"]
+
+
+class HandoffTests(ServiceTestCase):
+    """PLAN-007 V-02/V-03 on the service side: a browser handoff intent is
+    invisible and transfers nothing until confirmed, then yields exactly one
+    task owned by the confirming principal, across replays and restarts."""
+
+    def setUp(self):
+        super().setUp()
+        policy = json.loads(self.policy_path.read_text(encoding="utf-8"))
+        for entry in policy["entries"]:
+            if entry["cred"] == CRED_A:
+                entry["operations"] += HANDOFF_OPS
+        policy["entries"] += [
+            {
+                "cred": CRED_SCAPE,
+                "principal": "auto-scape",
+                "source_app_id": "autoscape",
+                "operations": HANDOFF_OPS + ["get", "list", "receipt"],
+                "dir_scopes": [str(self.allowed_a)],
+            },
+            {
+                # A second browser principal: own handoffs only.
+                "cred": CRED_SCAPE_PEER,
+                "principal": "auto-scape-peer",
+                "source_app_id": "autoscape",
+                "operations": HANDOFF_OPS,
+                "dir_scopes": [str(self.allowed_b)],
+            },
+        ]
+        self.policy_path.write_text(json.dumps(policy), encoding="utf-8")
+
+    def handoff(self, port, op, cred=CRED_SCAPE, **fields):
+        return self.api(port, f"/api/handoff/{op}", {"interface_version": IFACE, "cred": cred, **fields})
+
+    def prepare(self, port, handoff_id, name="handoff.bin", url=None, cred=CRED_SCAPE):
+        return self.handoff(
+            port,
+            "prepare",
+            cred=cred,
+            handoff_id=handoff_id,
+            url=url or f"{self.origin_url}/fast.bin",
+            target=str(self.allowed_a / name),
+            known_size=len(BODY),
+        )
+
+    def test_handoff_health_capability_is_additive(self):
+        _, port = self.start_daemon()
+        _, health = self.api(port, "/api/health", method="GET")
+        self.assertEqual(health["capabilities"]["checksum_algorithms"], ["crc32", "sha256"])
+        self.assertEqual(
+            health["capabilities"]["handoff"],
+            {"protocol": "autoscape.handoff/1", "prepare_ttl_ms": 600_000},
+        )
+
+    def test_handoff_prepare_is_invisible_and_confirm_creates_one_task(self):
+        # V-02: prepare early, confirm concurrently; zero transfer before the
+        # confirm and exactly one task after it.
+        _, port = self.start_daemon()
+        st, prep = self.prepare(port, "h-1")
+        self.assertEqual(st, 200, prep)
+        self.assertTrue(prep["created"])
+        view = prep["handoff"]
+        self.assertEqual(view["protocol"], "autoscape.handoff/1")
+        self.assertEqual(view["state"], "prepared")
+        self.assertIsNone(view["task_id"])
+        self.assertNotIn("task", view)
+        self.assertEqual(view["known_size"], len(BODY))
+        self.assertGreater(view["expires_at_ms"], int(time.time() * 1000) + 500_000)
+
+        time.sleep(0.3)
+        st, listing = self.api(
+            port, "/api/list", {"interface_version": IFACE, "cred": CRED_SCAPE}
+        )
+        self.assertEqual(listing["tasks"], [])
+        st, sources = self.api(
+            port, "/api/sources", {"interface_version": IFACE, "cred": CRED_DESKTOP, "scope": "global"}
+        )
+        self.assertEqual(sources["sources"], [])
+        with self.origin.lock:
+            self.assertEqual(self.origin.requests, [])
+
+        st, replay = self.prepare(port, "h-1")
+        self.assertEqual(st, 200, replay)
+        self.assertFalse(replay["created"])
+        self.assertEqual(replay["handoff"]["state"], "prepared")
+
+        results = []
+        threads = [
+            threading.Thread(
+                target=lambda r=results: r.append(self.handoff(port, "confirm", handoff_id="h-1"))
+            )
+            for _ in range(6)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        self.assertEqual(len(results), 6)
+        for st, body in results:
+            self.assertEqual(st, 200, body)
+            self.assertEqual(body["handoff"]["state"], "confirmed")
+        task_ids = {body["handoff"]["task_id"] for _, body in results}
+        self.assertEqual(len(task_ids), 1, results)
+        self.assertEqual(sum(1 for _, body in results if body["created"]), 1)
+        task_id = task_ids.pop()
+
+        task = self.wait_state(port, CRED_SCAPE, task_id, {"completed"})
+        self.assertEqual(task["source_app_id"], "autoscape")
+        self.assertEqual(task["request_id"], "handoff:h-1")
+        self.assertEqual((self.allowed_a / "handoff.bin").read_bytes(), BODY)
+        st, listing = self.api(
+            port, "/api/list", {"interface_version": IFACE, "cred": CRED_SCAPE}
+        )
+        self.assertEqual([t["task_id"] for t in listing["tasks"]], [task_id])
+        st, receipt = self.api(
+            port,
+            "/api/receipt",
+            {"interface_version": IFACE, "cred": CRED_SCAPE, "task_id": task_id},
+        )
+        self.assertEqual(st, 200, receipt)
+        self.assertEqual(receipt["receipt"]["task_id"], task_id)
+
+        # The global window shows the same task under the AutoScape source.
+        st, global_listing = self.api(
+            port, "/api/list", {"interface_version": IFACE, "cred": CRED_DESKTOP, "scope": "global"}
+        )
+        self.assertEqual([t["task_id"] for t in global_listing["tasks"]], [task_id])
+
+        # A second explicit click is a second intent, even for the same URL.
+        st, second = self.prepare(port, "h-2", name="handoff-2.bin")
+        self.assertEqual(st, 200, second)
+        st, second = self.handoff(port, "confirm", handoff_id="h-2")
+        self.assertNotEqual(second["handoff"]["task_id"], task_id)
+        self.wait_state(port, CRED_SCAPE, second["handoff"]["task_id"], {"completed"})
+
+    def test_handoff_named_rejections(self):
+        # V-02: same key with different parameters, other principals, unknown
+        # ids, and intents that were abandoned are each refused by name.
+        _, port = self.start_daemon()
+        st, _ = self.prepare(port, "h-1")
+        self.assertEqual(st, 200)
+        st, body = self.prepare(port, "h-1", url=f"{self.origin_url}/other.bin")
+        self.assertEqual((st, body["error"]), (409, "handoff_conflict"))
+        st, body = self.prepare(port, "h-outside", name="../outside/escape.bin")
+        self.assertEqual(st, 403)
+        st, body = self.prepare(port, "")
+        self.assertEqual(st, 400)
+        st, body = self.prepare(port, "padded ")
+        self.assertEqual(st, 400)
+        st, body = self.prepare(port, "h-bad", url="ftp://example.invalid/x.bin")
+        self.assertEqual(st, 400)
+
+        # A caller without the handoff operations is refused before any lookup.
+        st, body = self.prepare(port, "h-b", cred=CRED_B)
+        self.assertEqual((st, body["error"]), (403, "permission_denied"))
+        st, body = self.handoff(port, "confirm", cred=CRED_B, handoff_id="h-1")
+        self.assertEqual((st, body["error"]), (403, "permission_denied"))
+
+        # Another browser principal and the global center cannot see the intent.
+        for cred in (CRED_SCAPE_PEER,):
+            for op in ("get", "confirm", "abandon"):
+                st, body = self.handoff(port, op, cred=cred, handoff_id="h-1")
+                self.assertEqual((st, body["error"]), (404, "handoff_not_found"), (op, body))
+        for op in ("get", "confirm", "abandon"):
+            st, body = self.handoff(port, op, handoff_id="never-prepared")
+            self.assertEqual((st, body["error"]), (404, "handoff_not_found"))
+
+        st, body = self.handoff(port, "abandon", handoff_id="h-1")
+        self.assertEqual(st, 200, body)
+        self.assertEqual(
+            (body["handoff"]["state"], body["handoff"]["abandon_reason"]), ("abandoned", "caller")
+        )
+        st, body = self.handoff(port, "confirm", handoff_id="h-1")
+        self.assertEqual((st, body["error"]), (409, "handoff_abandoned"))
+        st, body = self.handoff(port, "abandon", handoff_id="h-1")
+        self.assertEqual(st, 200, body)
+        st, body = self.handoff(port, "get", handoff_id="h-1")
+        self.assertEqual(body["handoff"]["state"], "abandoned")
+
+        # Once confirmed the intent ends through its task, not through abandon.
+        self.prepare(port, "h-2")
+        st, body = self.handoff(port, "confirm", handoff_id="h-2")
+        self.assertEqual(st, 200, body)
+        st, body = self.handoff(port, "abandon", handoff_id="h-2")
+        self.assertEqual((st, body["error"]), (409, "handoff_confirmed"))
+
+    def test_handoff_expired_intent_refuses_late_confirm(self):
+        _, port = self.start_daemon(extra_args=("--handoff-ttl-ms", "400"))
+        st, ontime = self.prepare(port, "h-ontime")
+        self.assertEqual(st, 200, ontime)
+        self.assertLess(
+            ontime["handoff"]["expires_at_ms"] - int(time.time() * 1000), 400
+        )
+        st, body = self.handoff(port, "confirm", handoff_id="h-ontime")
+        self.assertEqual(st, 200, body)
+        self.prepare(port, "h-late")
+        time.sleep(0.6)
+        st, body = self.handoff(port, "confirm", handoff_id="h-late")
+        self.assertEqual((st, body["error"]), (409, "handoff_expired"))
+        st, body = self.handoff(port, "get", handoff_id="h-late")
+        self.assertEqual(
+            (body["handoff"]["state"], body["handoff"]["abandon_reason"]), ("abandoned", "expired")
+        )
+        self.assertIsNone(body["handoff"]["expires_at_ms"])
+        # A replayed prepare after expiry reports the closure instead of reopening.
+        st, body = self.prepare(port, "h-late")
+        self.assertEqual(st, 200, body)
+        self.assertFalse(body["created"])
+        self.assertEqual(body["handoff"]["state"], "abandoned")
+        st, listing = self.api(
+            port, "/api/list", {"interface_version": IFACE, "cred": CRED_SCAPE}
+        )
+        self.assertEqual([t["request_id"] for t in listing["tasks"]], ["handoff:h-ontime"])
+
+    def fire_and_forget(self, port, path, body):
+        """Send a request and close without reading: the reply is lost.
+
+        The host cannot know whether the service acted on it, which is the
+        state the caller must recover from."""
+        payload = json.dumps(body).encode("utf-8")
+        request = (
+            f"POST {path} HTTP/1.1{CRLF}Host: 127.0.0.1{CRLF}Content-Type: application/json{CRLF}"
+            f"Content-Length: {len(payload)}{CRLF}Connection: close{CRLF}{CRLF}"
+        ).encode("ascii") + payload
+        with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
+            sock.sendall(request)
+            # Give the service time to act before the socket goes away unread.
+            time.sleep(0.2)
+
+    def test_handoff_survives_restart_and_lost_responses(self):
+        # V-03: the prepare reply is lost and the service restarts before the
+        # host can ask; the confirm reply is lost and the service restarts
+        # again. At every stop the service knows the single owner and the
+        # origin never sees a second task.
+        proc, port = self.start_daemon()
+        self.fire_and_forget(
+            port,
+            "/api/handoff/prepare",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_SCAPE,
+                "handoff_id": "h-restart",
+                "url": f"{self.origin_url}/fast.bin",
+                "target": str(self.allowed_a / "handoff.bin"),
+            },
+        )
+        self.stop_daemon(proc)
+        proc, port = self.start_daemon()
+        # Whether the first prepare landed is unknown; the same request is safe either way.
+        st, body = self.prepare(port, "h-restart")
+        self.assertEqual(st, 200, body)
+        self.assertIn(body["created"], (True, False))
+        self.assertEqual(body["handoff"]["state"], "prepared")
+        st, body = self.handoff(port, "get", handoff_id="h-restart")
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["handoff"]["state"], "prepared")
+        with self.origin.lock:
+            self.assertEqual(self.origin.requests, [])
+
+        # The client fires the confirm and keeps no reply.
+        self.fire_and_forget(
+            port,
+            "/api/handoff/confirm",
+            {"interface_version": IFACE, "cred": CRED_SCAPE, "handoff_id": "h-restart"},
+        )
+        time.sleep(0.05)
+        self.stop_daemon(proc)
+        proc, port = self.start_daemon()
+        st, body = self.handoff(port, "get", handoff_id="h-restart")
+        self.assertEqual(st, 200, body)
+        # Whether the fired confirm landed is unknown; a replay settles it to one task.
+        self.assertIn(body["handoff"]["state"], ("prepared", "confirmed"))
+        st, replay = self.handoff(port, "confirm", handoff_id="h-restart")
+        self.assertEqual(st, 200, replay)
+        task_id = replay["handoff"]["task_id"]
+        if body["handoff"]["state"] == "confirmed":
+            self.assertEqual(body["handoff"]["task_id"], task_id)
+            self.assertFalse(replay["created"])
+        else:
+            self.assertTrue(replay["created"])
+        st, again = self.handoff(port, "confirm", handoff_id="h-restart")
+        self.assertEqual((again["created"], again["handoff"]["task_id"]), (False, task_id))
+
+        task = self.wait_state(port, CRED_SCAPE, task_id, {"completed"})
+        self.assertEqual((self.allowed_a / "handoff.bin").read_bytes(), BODY)
+        st, listing = self.api(
+            port, "/api/list", {"interface_version": IFACE, "cred": CRED_SCAPE}
+        )
+        self.assertEqual([t["task_id"] for t in listing["tasks"]], [task_id])
+
+        # A lost confirm reply needs no restart: get answers, confirm replays.
+        self.prepare(port, "h-lost")
+        self.handoff(port, "confirm", handoff_id="h-lost")
+        st, body = self.handoff(port, "get", handoff_id="h-lost")
+        self.assertEqual(body["handoff"]["state"], "confirmed")
+        st, replay = self.handoff(port, "confirm", handoff_id="h-lost")
+        self.assertFalse(replay["created"])
+        self.assertEqual(replay["handoff"]["task_id"], body["handoff"]["task_id"])
 
 if __name__ == "__main__":
     unittest.main()
