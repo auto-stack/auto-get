@@ -3,7 +3,11 @@ version: "0.1.0"
 description: "AutoGet Download Center"
 scene: "ui"
 render: "vue"
-api: "rust"
+# PLAN-004 / AutoUI PLAN-133: the proxy runs as a managed independent VM backend
+# process and receives the host configuration (address, literals, credential) in
+# its own environment. Requires api: "vm" and a nonzero back_port.
+api: "vm"
+back_process: "managed"
 icon: "download"
 title: "AutoGet"
 title_zh: "下载中心"
