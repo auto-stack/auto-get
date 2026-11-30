@@ -1,12 +1,19 @@
 # AutoGet 后台下载服务规范（downloads-service）
 
-Status: v0.2 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`).
+Status: v0.3 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`) and [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (hosted entry).
 
 ## 1. 定位与运行模式
 
 `downloads-service` 是 AutoGet 的单用户 loopback、单实例、SQLite 持久化后台下载服务，接口版本为 `downloads.fpack/1`。
 
-- 启动参数：`--data-dir <DIR> --policy <PATH> [--bind 127.0.0.1:0] [--max-global 4] [--max-per-origin 2] [--port-file <PATH>]`。
+- **独立启动参数（保持 v0.2 语义逐字不变）**：`--data-dir <DIR> --policy <PATH> [--bind 127.0.0.1:0] [--max-global 4] [--max-per-origin 2] [--port-file <PATH>]`。
+- **托管启动（AutoUI daemon 宿主）**：仅当进程环境 `DOWNLOADS_HOSTED` 非空时进入，且其值必须恰为 `1`；空值仍按独立入口处理。
+  - 必填项全部来自进程环境（`apps.manifest` 的 `daemon.env` 字面量 + `env_port` 键）：`DOWNLOADS_SERVICE_PORT`（清单 `env_port`，1–65535）、`DOWNLOADS_DATA_DIR`（SQLite 与 `service.lock` 所在数据根，须与清单 `data_root` 一致）、`DOWNLOADS_POLICY`（须为启动时可读、可解析的 policy 文件）。
+  - 路径值由服务展开 `%VAR%`、`$VAR`、`${VAR}`；展开后仍含变量或不是绝对路径即拒绝。
+  - 只绑定 `127.0.0.1:<port>`；调度上限固定 4/2；不写 `--port-file`；仍打印 `LISTENING <addr>`。托管模式拒绝任何命令行参数（含 `--bind 0.0.0.0:<port>`）。
+  - 具名拒绝：`hosted_{marker_invalid,cli_rejected,port_missing,port_invalid,data_dir_missing,data_dir_invalid,policy_missing,policy_invalid}`，以 `hosted config rejected: <code>: …` 打到 stderr、退出码 2，且发生在取锁、开库、监听之前（无任何文件副作用）。
+  - 已知宽松点（如实记录）：端口按 Rust `u16` 解析，`+65535`、`017854` 可接受；数据根指向既有文件或路径含尾空格时在取锁阶段以退出码 1 失败而非具名 2。
+  - daemon 端点端口（建议 17854）只由 `apps.manifest` 决定，不在本服务内固定。
 - 单实例锁：启动时在 `<data-dir>/service.lock` 获取独占文件锁，第二实例启动立即失败退出（非 0 退出码）。
 - 就绪输出：绑定监听后向 stdout 打印 `LISTENING <addr>` 并刷新，若指定 `--port-file` 则同步写入监听端口。
 
