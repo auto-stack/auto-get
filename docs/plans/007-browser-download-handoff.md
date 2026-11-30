@@ -217,6 +217,8 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 
 - `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 5 | from: executing | to: executing | status: executing | outcome: waiting | worktree: D:/autostack/auto-get | commit: 94e4d22 | next: user（解锁工作站）`
 
+- `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 6 | from: executing | to: executing | status: executing | outcome: blocked | worktree: D:/autostack/auto-get | commit: e791cd0 | next: user（解锁工作站）`
+
 ## 10. 待澄清事项
 
 - T-01 先证明锁定的 WebView2 实际运行时可以正向区分可转交下载，给出浏览器原传输停止的可观测证据，以及重启不丢失用户意图的方案。
@@ -227,6 +229,6 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - 解除条件（任选其一，需用户决定）：
     1. 扩展本目标授权，由同一目标在 AutoScape（原生入口、确认界面、回退与交接记录）、AutoUI/AutoOS（可信通道、进程身份、主体签发与组合 pin）各自立项并交付，然后回到 T-03；
     2. 由各仓 owner 分别交付上述三项，交付后以同一目标 `/goal finish plan 007` 继续 T-03。
-- **等待（2026-12-01 01:05 起）**：工作站处于锁屏，真实鼠标注入无法生效。解除条件：解锁工作站并保持到联合验收结束，然后以 `/goal finish plan 007` 继续 T-04。T-04 的正式桌面启动与真实点击验收（V-01、V-04、V-05）需要桌面保持解锁。已完成的替代证据见 T-03（无桌面输入的真实服务联合验证）。另有两条修正：拒绝路径不再用 `Handled=false`（实测 WebView2 自身流程不采用宿主路径，文件会落到用户默认下载目录），改为宿主保持接管并完成延迟，由浏览器继续写入交接目录；下载目标路径须按平台分隔符拼写。
+- **等待（2026-12-01 01:05 起）**：工作站处于锁屏，真实鼠标注入无法生效。解除条件：解锁工作站并保持到联合验收结束，然后以 `/goal finish plan 007` 继续 T-04。 截至 02:10 连续三个等待轮次（第 4–6 轮）工作站仍锁屏，按目标循环规则记为 `blocked`；其余可独立进行的工作（T-03 三仓交付、复审与合入）已完成，没有不依赖桌面输入的剩余工作。AutoOS 的组合 gitlink pin（`apps/auto-get` 仍在 `a37d90e`、`apps/auto-scape` 在 `dbb5a96`）与含 AutoUI PLAN-135 的桌面构建随 T-04/T-07 进行。T-04 的正式桌面启动与真实点击验收（V-01、V-04、V-05）需要桌面保持解锁。已完成的替代证据见 T-03（无桌面输入的真实服务联合验证）。另有两条修正：拒绝路径不再用 `Handled=false`（实测 WebView2 自身流程不采用宿主路径，文件会落到用户默认下载目录），改为宿主保持接管并完成延迟，由浏览器继续写入交接目录；下载目标路径须按平台分隔符拼写。
 - 环境：2026-12-01 01:40 D: 盘写满（681 GB，100%），导致一次 AutoUI 测试构建失败；已删除本目标在 `.wt/ui-135` 的构建产物（8.3 GB），`D:/autostack/.wt/scape-015/auto-scape/target`（7.7 GB）仍保留供联合验证复跑，归档时清理。
   - 交付 AutoScape 侧时须遵循 §8 T-01 的冻结规则：`Cancel` 后等到 `Interrupted/USER_CANCELED` 再 `confirm`；延迟对象必须存活到决定作出；无手势的脚本下载不能作为验收输入。
