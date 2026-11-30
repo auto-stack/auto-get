@@ -222,6 +222,15 @@ pub struct TaskStore {
     conn: Connection,
 }
 
+impl TaskRecord {
+    /// The stored staging path, only when it is one this task may own.
+    pub fn owned_staging(&self) -> Option<PathBuf> {
+        let path = self.part_path.as_deref().map(Path::new)?;
+        crate::segments::is_owned_staging(&self.task_id, Path::new(&self.managed_target), path)
+            .then(|| path.to_path_buf())
+    }
+}
+
 impl TaskStore {
     pub fn open(db_path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = db_path.parent() {
@@ -975,8 +984,8 @@ impl TaskStore {
         use crate::publish::{file_matches, PendingPublish};
         let target_path = Path::new(&task.managed_target);
         let fresh = |store: &mut Self, task: &TaskRecord| -> Result<bool, StoreError> {
-            if let Some(part) = task.part_path.as_deref() {
-                crate::segments::remove_staging(Path::new(part));
+            if let Some(part) = task.owned_staging() {
+                crate::segments::remove_staging(&part);
             }
             store.clear_segments(&task.task_id)?;
             if task.state != TaskState::Queued
@@ -999,8 +1008,8 @@ impl TaskStore {
         };
         let destination_taken =
             |store: &mut Self, task: &TaskRecord, message: &str| -> Result<bool, StoreError> {
-                if let Some(part) = task.part_path.as_deref() {
-                    crate::segments::remove_staging(Path::new(part));
+                if let Some(part) = task.owned_staging() {
+                    crate::segments::remove_staging(&part);
                 }
                 store.settle(
                     task,
@@ -1018,7 +1027,17 @@ impl TaskStore {
         // A publish that was interrupted is settled by the recorded identity.
         if let Some(intent) = task.publish_intent.clone() {
             let stage = intent.stage_path.clone();
-            return match resolve_pending_publish(target_path, &intent) {
+            // A stage outside the task's own staging is neither linked nor removed.
+            let pending = if crate::segments::is_owned_staging(
+                &task.task_id,
+                target_path,
+                &intent.stage_path,
+            ) {
+                resolve_pending_publish(target_path, &intent)
+            } else {
+                PendingPublish::Lost
+            };
+            return match pending {
                 PendingPublish::Completed { total } => self.settle(
                     &task,
                     TaskState::Completed,
@@ -1074,15 +1093,16 @@ impl TaskStore {
         // never discards the others.
         let segments = self.list_segments(&task.task_id)?;
         if !segments.is_empty() {
+            let owned_root =
+                task.part_path.as_deref().map(PathBuf::from).filter(|root| {
+                    crate::segments::is_owned_staging(&task.task_id, target_path, root)
+                });
             let usable = task.total_bytes.is_some()
                 && task
                     .etag
                     .as_deref()
                     .is_some_and(crate::engine::is_strong_etag)
-                && task
-                    .part_path
-                    .as_deref()
-                    .is_some_and(|root| Path::new(root).is_dir());
+                && owned_root.is_some_and(|root| root.is_dir());
             if !usable {
                 return fresh(self, &task);
             }
@@ -1405,13 +1425,71 @@ mod tests {
     }
 
     #[test]
+    fn recovery_never_touches_staging_the_task_does_not_own() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("out.bin");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("important.txt"), b"keep").unwrap();
+        let mut store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
+        let mut input = sample_input("x1", "http://127.0.0.1/range.bin");
+        input.managed_target = target.to_string_lossy().into_owned();
+        store.submit_task(input).unwrap();
+        // A corrupted or tampered row points the task at an unrelated directory.
+        let foreign = running_task(&mut store, &target, "x2");
+        let task = store
+            .transition_state(
+                &foreign.task_id,
+                foreign.version,
+                TaskState::Running,
+                4,
+                Some(30),
+                Some("\"v1\""),
+                Some(elsewhere.to_string_lossy().as_ref()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .replace_segments(&task.task_id, 1, &[(0, 29)])
+            .unwrap();
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let recovered = store.get_task_internal(&task.task_id).unwrap().unwrap();
+        assert_eq!(recovered.state, TaskState::Queued);
+        assert_eq!(recovered.part_path, None);
+        assert!(store.list_segments(&task.task_id).unwrap().is_empty());
+        assert_eq!(fs::read(elsewhere.join("important.txt")).unwrap(), b"keep");
+        // A publish intent outside the task's staging is dropped, not linked or removed.
+        let stage = dir.path().join("not-staging.part");
+        fs::write(&stage, b"foreign").unwrap();
+        let third = running_task(&mut store, &target, "x3");
+        store
+            .record_publish_intent(
+                &third.task_id,
+                third.version,
+                &PublishIntent {
+                    stage_path: stage.clone(),
+                    total: 7,
+                    identity: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.recover_on_startup().unwrap(), 1);
+        let requeued = store.get_task_internal(&third.task_id).unwrap().unwrap();
+        assert_eq!(requeued.state, TaskState::Queued);
+        assert!(!target.exists());
+        assert_eq!(fs::read(&stage).unwrap(), b"foreign");
+    }
+
+    #[test]
     fn segment_recovery_truncates_uncommitted_tails_and_redoes_short_files() {
         use crate::segments::{open_segment, segment_path};
         let dir = tempdir().unwrap();
         let target = dir.path().join("out.bin");
-        let root = dir.path().join(".auto-get-tsk");
         let mut store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
         let mut task = running_task(&mut store, &target, "s1");
+        let root = crate::segments::staging_root(&target, &task.task_id);
         fs::create_dir_all(&root).unwrap();
         store
             .replace_segments(&task.task_id, 1, &[(0, 9), (10, 19), (20, 29)])

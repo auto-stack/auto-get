@@ -8,7 +8,7 @@
 // are reused after a pause, an interruption or a restart.
 
 use crate::engine::{is_strong_etag, parse_content_range, TransferControl, DEFAULT_IDLE_TIMEOUT};
-use crate::publish::{available_bytes, DigestState, ExpectedChecksum};
+use crate::publish::{available_bytes, ExpectedChecksum};
 use crate::Source;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -127,6 +127,25 @@ pub fn open_segment(path: &Path, persisted: u64) -> io::Result<(File, u64)> {
     }
     file.seek(SeekFrom::Start(trusted))?;
     Ok((file, trusted))
+}
+
+/// Whether `path` is staging this task itself may own next to its destination:
+/// its segment directory, or a `.part` file directly in the destination's
+/// directory. A stored path that points anywhere else is never trusted.
+pub fn is_owned_staging(task_id: &str, destination: &Path, path: &Path) -> bool {
+    if path == staging_root(destination, task_id) {
+        return true;
+    }
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if path.parent() != Some(parent) {
+        return false;
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".auto-get-") && name.ends_with(".part"))
 }
 
 /// Remove a task's staging: a single `.part` file or the segment directory.
@@ -405,8 +424,8 @@ async fn transfer_segment(
         // The request waits for the task and origin budgets; pause, cancel and
         // abort interrupt the wait.
         let permits = {
-            let notified = shared.control.notify.notified();
-            let aborted = shared.abort.notify.notified();
+            let notified = shared.control.wait_paused_or_canceled();
+            let aborted = shared.abort.wait_paused_or_canceled();
             tokio::pin!(notified, aborted);
             let task_permit = shared.task_permits.clone().acquire_owned();
             tokio::select! {
@@ -419,8 +438,8 @@ async fn transfer_segment(
             return SegmentEnd::Canceled;
         };
         let budget = {
-            let notified = shared.control.notify.notified();
-            let aborted = shared.abort.notify.notified();
+            let notified = shared.control.wait_paused_or_canceled();
+            let aborted = shared.abort.wait_paused_or_canceled();
             tokio::pin!(notified, aborted);
             tokio::select! {
                 permits = shared.budget.acquire(&shared.origin_key) => Some(permits),
@@ -457,8 +476,8 @@ async fn transfer_segment(
                 if attempts_left > 0 {
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
-                        _ = shared.control.notify.notified() => {}
-                        _ = shared.abort.notify.notified() => {}
+                        _ = shared.control.wait_paused_or_canceled() => {}
+                        _ = shared.abort.wait_paused_or_canceled() => {}
                     }
                     backoff = (backoff * 3).min(Duration::from_secs(5));
                 }
@@ -466,11 +485,25 @@ async fn transfer_segment(
             }
             Err(_) => {
                 drop(task_permit);
-                let _ = checkpoint(&mut file, persisted);
-                return SegmentEnd::Exhausted {
-                    code: "timeout",
-                    message: "download failed (timeout)".to_owned(),
-                };
+                if let Err(error) = checkpoint(&mut file, persisted) {
+                    return SegmentEnd::Fatal {
+                        code: file_error_code(&error),
+                        message: error.to_string(),
+                    };
+                }
+                if attempts_left == 0 {
+                    return SegmentEnd::Exhausted {
+                        code: "timeout",
+                        message: "download failed (timeout)".to_owned(),
+                    };
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = shared.control.wait_paused_or_canceled() => {}
+                    _ = shared.abort.wait_paused_or_canceled() => {}
+                }
+                backoff = (backoff * 3).min(Duration::from_secs(5));
+                continue;
             }
         };
         drop(task_permit);
@@ -527,8 +560,8 @@ async fn transfer_segment(
             let _ = checkpoint(&mut file, persisted);
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
-                _ = shared.control.notify.notified() => {}
-                _ = shared.abort.notify.notified() => {}
+                _ = shared.control.wait_paused_or_canceled() => {}
+                _ = shared.abort.wait_paused_or_canceled() => {}
             }
             backoff = (backoff * 3).min(Duration::from_secs(5));
             continue;
@@ -537,12 +570,14 @@ async fn transfer_segment(
         let mut response = response;
         let mut failure: Option<(&'static str, String)> = None;
         loop {
-            let notified = shared.control.notify.notified();
-            tokio::pin!(notified);
+            let notified = shared.control.wait_paused_or_canceled();
+            let aborted = shared.abort.wait_paused_or_canceled();
+            tokio::pin!(notified, aborted);
             let step_timeout = (shared.deadline - Instant::now()).min(DEFAULT_IDLE_TIMEOUT);
             let chunk = tokio::select! {
                 chunk = tokio::time::timeout(step_timeout, response.chunk()) => Some(chunk),
                 _ = &mut notified => None,
+                _ = &mut aborted => None,
             };
             let chunk = match chunk {
                 Some(chunk) => chunk,
@@ -623,8 +658,8 @@ async fn transfer_segment(
         if failure.take().is_some() && attempts_left > 0 {
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
-                _ = shared.control.notify.notified() => {}
-                _ = shared.abort.notify.notified() => {}
+                _ = shared.control.wait_paused_or_canceled() => {}
+                _ = shared.abort.wait_paused_or_canceled() => {}
             }
             backoff = (backoff * 3).min(Duration::from_secs(5));
         }
@@ -801,7 +836,7 @@ async fn assemble(
         Ok(out) => out,
         Err(error) => return failed(file_error_code(&error), error.to_string()),
     };
-    let mut digest = DigestState::for_expected(expected);
+    let _ = expected;
     let mut assembled = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
     for segment in &set.segments {
@@ -830,7 +865,6 @@ async fn assemble(
                     "segment file longer than its range".to_owned(),
                 );
             }
-            digest.update(&buffer[..read]);
             if let Err(error) = out.write_all(&buffer[..read]) {
                 return failed(file_error_code(&error), error.to_string());
             }

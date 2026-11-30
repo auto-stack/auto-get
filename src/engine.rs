@@ -42,6 +42,17 @@ impl TransferControl {
         self.pause_flag.load(Ordering::SeqCst)
     }
 
+    /// Resolves once a pause or cancel request arrives. The wait is registered
+    /// before the flags are read, so a request made just before is not lost.
+    pub async fn wait_paused_or_canceled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        if self.is_paused() || self.is_canceled() {
+            return;
+        }
+        notified.await;
+    }
+
     pub fn is_canceled(&self) -> bool {
         self.cancel_flag.load(Ordering::SeqCst)
     }

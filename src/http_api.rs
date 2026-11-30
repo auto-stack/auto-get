@@ -14,18 +14,22 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const CHECKSUM_ALGORITHMS: [ChecksumAlgorithm; 2] =
     [ChecksumAlgorithm::Crc32, ChecksumAlgorithm::Sha256];
 
-#[derive(Deserialize)]
-struct ChecksumEnvelope {
-    algorithm: String,
-    value: String,
-}
-
-fn parse_checksum(
-    checksum: Option<ChecksumEnvelope>,
-) -> Result<Option<ExpectedChecksum>, ServiceError> {
-    checksum
-        .map(|checksum| ExpectedChecksum::parse(&checksum.algorithm, &checksum.value))
-        .transpose()
+/// The optional expectation is exactly `{"algorithm": str, "value": str}`.
+/// Anything else (array, non-string member, padded algorithm) is an input error.
+fn parse_checksum(raw: Option<Value>) -> Result<Option<ExpectedChecksum>, ServiceError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let invalid = || ServiceError::InvalidRequest("checksum must be {algorithm, value}".to_owned());
+    let member = |name: &str| -> Result<&str, ServiceError> {
+        value.get(name).and_then(Value::as_str).ok_or_else(invalid)
+    };
+    let algorithm = member("algorithm")?;
+    if algorithm != algorithm.trim() {
+        return Err(invalid());
+    }
+    ExpectedChecksum::parse(algorithm, member("value")?)
+        .map(Some)
         .map_err(ServiceError::InvalidRequest)
 }
 
@@ -56,7 +60,7 @@ struct Envelope {
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
-    checksum: Option<ChecksumEnvelope>,
+    checksum: Option<Value>,
 }
 
 fn parse_scope(scope: Option<&str>) -> Result<bool, ServiceError> {

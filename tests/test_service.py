@@ -1015,6 +1015,7 @@ class RangeOriginHandler(BaseHTTPRequestHandler):
                 "probe": probe,
                 "status": None,
                 "bytes": 0,
+                "at": time.monotonic(),
                 "seg": "probe" if probe else None,
             }
             srv.log.append(record)
@@ -1022,6 +1023,8 @@ class RangeOriginHandler(BaseHTTPRequestHandler):
                 srv.seg_active += 1
                 srv.seg_max_active = max(srv.seg_max_active, srv.seg_active)
         try:
+            if seg_mode := srv.seg_modes.get(seg_hint := (int(rng.split("=")[1].split("-")[0]) // SEG if rng and rng != "bytes=0-0" else -1)):
+                mode = seg_mode
             status, payload, headers, seg = self.plan(rng, if_range, probe, mode, body, etag)
             record["status"] = status
             record["seg"] = seg if seg is not None else record["seg"]
@@ -1096,7 +1099,7 @@ class RangeOriginHandler(BaseHTTPRequestHandler):
                 if sent >= stall["after"]:
                     # Let the other segments finish so exactly one is partial.
                     deadline = time.monotonic() + 5
-                    while len([d for d in srv.done_segs if d[0] == path]) < 3:
+                    while not stall.get("solo") and len([d for d in srv.done_segs if d[0] == path]) < 3:
                         if time.monotonic() > deadline:
                             break
                         time.sleep(0.01)
@@ -1151,6 +1154,7 @@ class SegmentedTests(ServiceTestCase):
         server.stall = {}
         server.drop = {}
         server.barrier = None
+        server.seg_modes = {}
         server.seg_delay = 0
         server.seg_active = 0
         server.seg_max_active = 0
@@ -1408,12 +1412,33 @@ class SegmentedTests(ServiceTestCase):
                     for record in ranges:
                         self.assertEqual(record["if_range"], '"big-v1"')
                         self.assertEqual(record.get("dropped", False), record["status"] != 416)
-                        self.assertLessEqual(record["bytes"], 3 * RangeOriginHandler.CHUNK)
+                        self.assertLess(record["bytes"], SEG, "a voided range ran to completion")
                 self.assertEqual(len(plains), 1)
                 self.assertEqual(plains[0]["status"], 200)
                 self.assertGreater(done["version"], sub["task"]["version"])
                 self.assertEqual(done["transfer_gen"], 0 if probed_as_plain else 1)
                 self.origin.modes.clear()
+
+    def test_v03b_fallback_stops_segments_already_streaming(self):
+        _, port = self.segmented_daemon()
+        # Segment 0 is held in the middle of a valid 206 body; segment 1 is
+        # answered by a plain 200, which voids the whole generation.
+        self.origin.stall["/big.bin"] = {
+            "seg": 0, "after": 64 * KIB, "reached": threading.Event(),
+            "gate": threading.Event(), "timeout": 8, "solo": True,
+        }
+        self.origin.seg_modes = {1: "ignore_range"}
+        st, sub = self.submit(port, "v03b", "/big.bin")
+        self.assertEqual(st, 200, sub)
+        self.assert_completed(port, sub, "v03b", BIG)
+        log = self.origin.log
+        verdict = next(r for r in log if not r["probe"] and r["status"] == 200)
+        plain = [r for r in log if not r["probe"] and r["range"] is None]
+        self.assertEqual(len(plain), 1)
+        self.assertLess(plain[0]["at"] - verdict["at"], 1.5, "fallback waited for the streaming segment")
+        streamed = next(r for r in log if r.get("seg") == 0 and not r["probe"])
+        # The origin was still holding segment 0 at 64 KiB when the fallback ran.
+        self.assertLessEqual(streamed["bytes"], 96 * KIB)
 
     def test_v04_optional_checksum_gates_publication(self):
         _, port = self.segmented_daemon()
@@ -1458,6 +1483,8 @@ class SegmentedTests(ServiceTestCase):
             {"algorithm": "sha256", "value": 5},
             "sha256:00",
             {"value": "0" * 8},
+            ["crc32", "0" * 8],
+            {"algorithm": " crc32 ", "value": "0" * 8},
         ):
             st, rejected = self.submit(port, f"v04-bad-shape-{abs(hash(str(bad))) % 1000}", "/small.bin", bad)
             self.assertEqual(st, 400, bad)
@@ -1491,7 +1518,13 @@ class SegmentedTests(ServiceTestCase):
         failed = self.wait_state(port, CRED_A, sub["task"]["task_id"], {"failed"}, timeout=6)
         self.assertEqual(failed["error_code"], "transport")
         self.assertFalse((self.allowed_a / "v04-short.bin").exists())
-        self.assertEqual(sum(1 for r in self.segment_requests("/mid.bin") if r.get("dropped")), 16)
+        served = self.segment_requests("/mid.bin")
+        # Every segment is cut off on each attempt; one exhausting its retries
+        # stops the others, so there are at most four attempts per segment.
+        starts = {int(r["range"].split("-")[0].removeprefix("bytes=")) for r in served}
+        self.assertEqual({s for s in starts if s % (64 * KIB) == 0}, {0, 64 * KIB, 128 * KIB, 192 * KIB})
+        self.assertTrue(4 <= len(served) <= 16)
+        self.assertTrue(all(r.get("dropped") for r in served))
 
     def test_v05_interrupted_publish_is_settled_by_evidence(self):
 

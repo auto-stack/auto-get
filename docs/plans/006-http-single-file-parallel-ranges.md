@@ -133,7 +133,7 @@ touched_goals: []
 | Test module / actual scope | Result | Preparation/build | Tests | Total wall time |
 |---|---|---|---|---|
 | `cargo test --locked`（`download_core` 单测） | 21/21（12 既有 + 9 新增） | 增量 <4s | 0.14s | 1.1s（已构建） |
-| `tests/test_cli.py`（`target/debug/auto-get.exe`） | 7/7，复用 dev 产物 | 0 | 1.4s | 1.6s |
+| `tests/test_cli.py`（`target/debug/auto-get.exe`） | 12/12，复用 dev 产物 | 0 | 1.4s | 1.6s |
 | `tests/test_service.py`（`target/debug/downloads-service.exe`） | 16/16（8 既有 + 8 新增） | 复用 dev 产物 | 13.8s | 13.8s |
 | `tests/test_hosting.py` | 6/6 | `auto build` 预生成 | 13.4s | 13.6s |
 | `tests/test_dual_track.py`（Vue + VM，含 V-06） | 7/7，连续三轮 | `auto build`（主仓 16.7s、verify-host 24.9s） | 19.3s / 21.0s / 17.5s | 同左 |
@@ -165,6 +165,22 @@ touched_goals: []
 | `store::tests::evidence_tasks_complete_only_with_proof` | 同长度外来目标不补记；预期校验一致才补记 | dev | 0.080 | Pass |
 
 既有用例的夹具调整（语义按设计变化，断言未放松）：来源夹具对无 `If-Range` 的 `bytes=0-0` 探测回 206；健康体断言改为“v1 字段不变 + `capabilities`”；暂停续传例新增断言“先探测、1 MiB 仍单连接”。`test_dual_track.py` 的 C-01 等待竞态改为等待筛选快照到达（PLAN-004 记录的 F-08）。逐例计时回执 `D:/autostack/plan-artifacts/plan-006/t06/new-case-timings.json`。
+
+- `stage: review | review_scope: final | reviewer_identity: 独立复审子代理（与实现不同上下文；只读代码、复跑套件、以脚本探测反例，未改源码） | plan_id: PLAN-006 | plan_revision: r1 | outcome: needs_fix | worktree_path: D:/autostack/auto-get | branch: main | reviewed_commit: b699a45 | 复跑：单测 21/21、CLI 12/12、服务 16/16、双轨 7/7、托管 6/6，20 个新增用例均 ≤10s（最慢 VM 6.34s） | findings: F1 major 回退不中止在途分片（已执行确认）；F2 major `GetDiskFreeSpaceExW` 入参缺 NUL 结尾；F3 minor `part_path` 未校验即 `remove_dir_all`（已执行确认，可删任意目录）；F4 minor 响应头阶段空闲超时不重试；F5 minor 分片发布在硬链接前不响应取消；F6 minor `checksum` 接受数组与带空白算法名；F7–F10 note；规范 5 句不实；计划 §9 `test_cli` 计数误记 7/7（实为 12/12） | evidence: D:/autostack/plan-artifacts/plan-006/review/（probe_review.py、probe_a.log、new-case-timings.json 等） | next: work（有界修复）
+
+修复轮 1（work，同一 clone）：
+
+| finding | 不变量 | 受影响路径 | 修复与永久用例 | 当前结果 |
+|---|---|---|---|---|
+| F1 | 代次作废后，任何在途分片不得继续传输或写入 | 分片流式读取循环、预算等待、退避等待 | 根因比复审描述更深：`notify_waiters()` 只唤醒已注册的等待者，工作协程在通知之后才创建 `notified()` 就永久错过（暂停 / 取消同样受影响）。新增 `TransferControl::wait_paused_or_canceled`（先注册等待再读标志），`segments.rs` 的 14 处等待全部改用；流循环同时监听中止。新用例 `test_v03b_fallback_stops_segments_already_streaming`（一片停在合法 206 体内、另一片回 200：明文 GET 须在 1.5s 内到达，修复前 >3s） | 通过 |
+| F2 | Win32 字符串入参以 NUL 结尾 | `available_bytes` | 追加 `0` | 通过（编译 + 容量检查路径被 V-01 间接触发） |
+| F3 | 只信任 / 删除任务自己的暂存 | 恢复、取消、重试、回退清理、发布意图暂存 | `segments::is_owned_staging` + `TaskRecord::owned_staging`；新单测 `recovery_never_touches_staging_the_task_does_not_own` | 通过 |
+| F4 | 响应头阶段的超时与其他中断一样消耗重试预算 | `request.send()` 超时分支 | 同传输错误处理（checkpoint、退避、耗尽判定） | 通过（阅读 + 既有超时路径） |
+| F5 | 硬链接前的取消取消发布 | `service.rs::publish` | 调用 `publish_staged` 前检查 `control.is_canceled()` | 通过（阅读；无可控故障点，未单独执行） |
+| F6 | `checksum` 形状严格 | `http_api.rs::parse_checksum` | 改为 `Value` 手工校验；V-04 增数组与带空白算法名两例 | 通过 |
+| F7 | 不做无用的摘要计算 | `assemble` | 移除组装阶段的摘要，发布前统一计算一次 | 通过 |
+
+复跑（修复后）：单测 22/22、CLI 12/12、服务 17/17（连续三轮）、双轨 7/7、托管 6/6；新增用例最慢 VM 7.53s（机器同时有他人构建）。既有断言的两处调整均为把时序上界换成语义不变量：V-03 坏分片“不得跑完整区间”，V-04 短 206 场景“四片各至少一次、每片至多四次、全部被截断”。
 
 ## 10. 待澄清事项
 

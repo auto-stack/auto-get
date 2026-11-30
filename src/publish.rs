@@ -275,7 +275,8 @@ pub fn available_bytes(path: &Path) -> Option<u64> {
             _total_free: *mut u64,
         ) -> i32;
     }
-    let directory: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+    let mut directory: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+    directory.push(0);
     let mut available = 0u64;
     let mut total = 0u64;
     let mut total_free = 0u64;

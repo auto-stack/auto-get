@@ -352,10 +352,13 @@ impl DownloadService {
         let expected = task.checksum.clone();
 
         // A single-connection `.part` with a strong ETag resumes on its own path.
+        let task_id_for_staging = task.task_id.clone();
         let single_part = task
             .part_path
             .clone()
-            .filter(|part| !Path::new(part).is_dir());
+            .map(PathBuf::from)
+            .filter(|part| segments::is_owned_staging(&task_id_for_staging, &destination, part))
+            .filter(|part| !part.is_dir());
         if let Some(part) = single_part.as_deref() {
             if task.bytes_written > 0 && task.etag.as_deref().is_some_and(is_strong_etag) {
                 return self
@@ -452,7 +455,7 @@ impl DownloadService {
         .await;
         match outcome {
             segments::SegmentedOutcome::Assembled { stage } => {
-                self.publish(task, &destination, &set, &stage, expected.as_ref())
+                self.publish(task, &destination, &set, &stage, expected.as_ref(), control)
             }
             segments::SegmentedOutcome::Paused { persisted } => {
                 EngineOutcome::Paused(crate::engine::Checkpoint {
@@ -539,6 +542,9 @@ impl DownloadService {
             .part_path
             .as_deref()
             .map(PathBuf::from)
+            .filter(|root| {
+                segments::is_owned_staging(&task.task_id, Path::new(&task.managed_target), root)
+            })
             .filter(|root| root.is_dir())
         else {
             self.discard_segments(task);
@@ -674,8 +680,8 @@ impl DownloadService {
     }
 
     fn discard_segments(&self, task: &TaskRecord) {
-        if let Some(root) = task.part_path.as_deref() {
-            segments::remove_staging(Path::new(root));
+        if let Some(root) = task.owned_staging() {
+            segments::remove_staging(&root);
         }
         if let Ok(store) = self.store.lock() {
             let _ = store.clear_segments(&task.task_id);
@@ -690,6 +696,7 @@ impl DownloadService {
         set: &SegmentSet,
         stage: &Path,
         expected: Option<&ExpectedChecksum>,
+        control: &TransferControl,
     ) -> EngineOutcome {
         {
             let root_str = set.root.to_string_lossy().into_owned();
@@ -708,6 +715,12 @@ impl DownloadService {
             ) {
                 task.version = next.version;
             }
+        }
+        // A cancel that arrives before the hard link wins; after it the file is published.
+        if control.is_canceled() {
+            segments::remove_staging(&set.root);
+            self.discard_segments(task);
+            return EngineOutcome::Canceled;
         }
         let outcome = publish_staged(destination, stage, expected, |intent| {
             record_intent(&self.store, &task.task_id, task.version, &intent)
@@ -1098,8 +1111,8 @@ impl DownloadService {
                     Some("retry"),
                 )?
             } else {
-                if let Some(part) = task.part_path.as_deref() {
-                    segments::remove_staging(Path::new(part));
+                if let Some(part) = task.owned_staging() {
+                    segments::remove_staging(&part);
                 }
                 store.transition_state(
                     &task.task_id,
