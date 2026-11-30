@@ -165,6 +165,8 @@ pub enum StoreError {
     HandoffClosed(String),
     /// The intent already produced its task; it ends through that task instead.
     HandoffConfirmed,
+    /// A task already exists under the intent's task key `handoff:<id>`.
+    HandoffKeyTaken,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -1338,6 +1340,34 @@ impl TaskStore {
         ))
     }
 
+    /// The target directory a prepared intent would write to, for a fresh
+    /// scope check at confirm time.
+    pub fn handoff_target(
+        &self,
+        owner_principal: &str,
+        handoff_id: &str,
+    ) -> Result<Option<PathBuf>, StoreError> {
+        let Some(record) = self.get_handoff(owner_principal, handoff_id)? else {
+            return Ok(None);
+        };
+        if record.state != HandoffState::Prepared {
+            return Ok(None);
+        }
+        let raw: String = self.conn.query_row(
+            "SELECT input FROM handoffs WHERE owner_principal = ?1 AND handoff_id = ?2",
+            params![owner_principal, handoff_id],
+            |row| row.get(0),
+        )?;
+        let input: HandoffInput = serde_json::from_str(&raw).map_err(|e| {
+            StoreError::Db(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            ))
+        })?;
+        Ok(Some(PathBuf::from(input.managed_target)))
+    }
+
     pub fn get_handoff(
         &self,
         owner_principal: &str,
@@ -1425,6 +1455,20 @@ impl TaskStore {
                 Ok((record, task))
             }
             HandoffState::Prepared => {
+                // `handoff:<id>` is the task key of this intent. A plain submit may already
+                // have used it: refuse by name instead of surfacing the unique index.
+                let taken: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM tasks WHERE owner_principal = ?1 AND request_id = ?2",
+                        params![owner_principal, format!("handoff:{handoff_id}")],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if taken {
+                    return Err(StoreError::HandoffKeyTaken);
+                }
                 let raw: String = self.conn.query_row(
                     "SELECT input FROM handoffs WHERE owner_principal = ?1 AND handoff_id = ?2",
                     params![owner_principal, handoff_id],

@@ -56,6 +56,7 @@ impl From<StoreError> for ServiceError {
                 Self::Handoff(HandoffError::Closed(reason))
             }
             StoreError::HandoffConfirmed => Self::Handoff(HandoffError::AlreadyConfirmed),
+            StoreError::HandoffKeyTaken => Self::Handoff(HandoffError::KeyTaken),
             StoreError::Db(e) => Self::Internal(e.to_string()),
         }
     }
@@ -1188,6 +1189,8 @@ pub enum HandoffError {
     Closed(String),
     /// `abandon` on an intent that already produced its task.
     AlreadyConfirmed,
+    /// A task already exists under the intent's task key.
+    KeyTaken,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1345,6 +1348,13 @@ impl DownloadService {
         let (view, created) = {
             let mut store = self.store.lock().expect("store lock");
             let before = Self::load_handoff(&mut store, caller, handoff_id, ttl)?;
+            if before.state == HandoffState::Prepared {
+                // The policy may have narrowed since prepare: the target must
+                // still be inside what the caller may write now.
+                if let Some(target) = store.handoff_target(&caller.principal, handoff_id)? {
+                    validate_target_in_scopes(caller, &target)?;
+                }
+            }
             let (record, _task) = store
                 .confirm_handoff(&caller.principal, handoff_id)
                 .map_err(handoff_store_error)?;
@@ -1388,6 +1398,7 @@ fn handoff_store_error(error: StoreError) -> ServiceError {
         StoreError::NotFound => ServiceError::Handoff(HandoffError::NotFound),
         StoreError::HandoffClosed(reason) => ServiceError::Handoff(HandoffError::Closed(reason)),
         StoreError::HandoffConfirmed => ServiceError::Handoff(HandoffError::AlreadyConfirmed),
+        StoreError::HandoffKeyTaken => ServiceError::Handoff(HandoffError::KeyTaken),
         other => ServiceError::from(other),
     }
 }

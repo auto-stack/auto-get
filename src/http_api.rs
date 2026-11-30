@@ -497,6 +497,10 @@ fn map_error(error: ServiceError) -> (u16, Value) {
                 "reason": reason,
             }),
         ),
+        ServiceError::Handoff(HandoffError::KeyTaken) => (
+            409,
+            json!({"error": "handoff_key_taken", "message": "a task already exists under this handoff key"}),
+        ),
         ServiceError::Handoff(HandoffError::AlreadyConfirmed) => (
             409,
             json!({"error": "handoff_confirmed", "message": "the task already exists; cancel the task instead"}),

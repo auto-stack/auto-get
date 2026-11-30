@@ -1657,12 +1657,17 @@ class HandoffTests(ServiceTestCase):
         for entry in policy["entries"]:
             if entry["cred"] == CRED_A:
                 entry["operations"] += HANDOFF_OPS
+            # The center holds every handoff operation globally; intents still stay private.
+            if entry["cred"] == CRED_DESKTOP:
+                entry["operations"] += HANDOFF_OPS
+                entry["global_operations"] = entry["global_operations"] + HANDOFF_OPS
         policy["entries"] += [
             {
                 "cred": CRED_SCAPE,
                 "principal": "auto-scape",
                 "source_app_id": "autoscape",
-                "operations": HANDOFF_OPS + ["get", "list", "receipt"],
+                # `submit` too, so a plain task can take a handoff key first.
+                "operations": HANDOFF_OPS + ["submit", "get", "list", "receipt"],
                 "dir_scopes": [str(self.allowed_a)],
             },
             {
@@ -1803,11 +1808,19 @@ class HandoffTests(ServiceTestCase):
         st, body = self.handoff(port, "confirm", cred=CRED_B, handoff_id="h-1")
         self.assertEqual((st, body["error"]), (403, "permission_denied"))
 
-        # Another browser principal and the global center cannot see the intent.
-        for cred in (CRED_SCAPE_PEER,):
+        # Another browser principal, and the center despite its global handoff
+        # operations, cannot see the intent: global rights never reach an intent.
+        for cred in (CRED_SCAPE_PEER, CRED_DESKTOP):
             for op in ("get", "confirm", "abandon"):
                 st, body = self.handoff(port, op, cred=cred, handoff_id="h-1")
                 self.assertEqual((st, body["error"]), (404, "handoff_not_found"), (op, body))
+        # The center can prepare its own intent under the same id: a separate record.
+        st, own = self.handoff(
+            port, "prepare", cred=CRED_DESKTOP, handoff_id="h-1",
+            url=f"{self.origin_url}/fast.bin", target=str(self.allowed_desktop / "center.bin"),
+        )
+        self.assertEqual(st, 200, own)
+        self.assertTrue(own["created"])
         for op in ("get", "confirm", "abandon"):
             st, body = self.handoff(port, op, handoff_id="never-prepared")
             self.assertEqual((st, body["error"]), (404, "handoff_not_found"))
@@ -1946,6 +1959,57 @@ class HandoffTests(ServiceTestCase):
         st, replay = self.handoff(port, "confirm", handoff_id="h-lost")
         self.assertFalse(replay["created"])
         self.assertEqual(replay["handoff"]["task_id"], body["handoff"]["task_id"])
+
+
+    def test_handoff_confirm_refuses_a_taken_task_key_by_name(self):
+        # A plain submit may already use the key `handoff:<id>`: confirm must
+        # refuse by name, keep the intent unconfirmed and never create a task.
+        _, port = self.start_daemon()
+        key = "h-taken"
+        st, _ = self.prepare(port, key, name="taken.bin")
+        self.assertEqual(st, 200)
+        target = str(self.allowed_a / "plain.bin")
+        st, plain = self.api(
+            port,
+            "/api/submit",
+            {"interface_version": IFACE, "cred": CRED_SCAPE, "request_id": f"handoff:{key}",
+             "url": f"{self.origin_url}/fast.bin", "target": target},
+        )
+        self.assertEqual(st, 200, plain)
+        plain_id = plain["task"]["task_id"]
+        for _ in range(2):
+            st, body = self.handoff(port, "confirm", handoff_id=key)
+            self.assertEqual((st, body["error"]), (409, "handoff_key_taken"), body)
+        st, view = self.handoff(port, "get", handoff_id=key)
+        self.assertEqual(view["handoff"]["state"], "prepared")
+        self.assertIsNone(view["handoff"]["task_id"])
+        st, listing = self.api(port, "/api/list", {"interface_version": IFACE, "cred": CRED_SCAPE})
+        self.assertEqual([t["task_id"] for t in listing["tasks"]], [plain_id])
+        # The intent is still closable.
+        st, body = self.handoff(port, "abandon", handoff_id=key)
+        self.assertEqual(st, 200, body)
+
+    def test_handoff_confirm_honours_a_narrowed_scope(self):
+        # dir_scopes are read on every request: a target that was allowed at
+        # prepare but is outside the scopes at confirm is refused, and nothing
+        # is created.
+        _, port = self.start_daemon()
+        st, _ = self.prepare(port, "h-scope", name="scope.bin")
+        self.assertEqual(st, 200)
+        policy = json.loads(self.policy_path.read_text(encoding="utf-8"))
+        narrowed = self.root / "narrowed"
+        narrowed.mkdir()
+        for entry in policy["entries"]:
+            if entry["cred"] == CRED_SCAPE:
+                entry["dir_scopes"] = [str(narrowed)]
+        self.policy_path.write_text(json.dumps(policy), encoding="utf-8")
+        st, body = self.handoff(port, "confirm", handoff_id="h-scope")
+        self.assertEqual((st, body["error"]), (403, "permission_denied"), body)
+        st, view = self.handoff(port, "get", handoff_id="h-scope")
+        self.assertEqual(view["handoff"]["state"], "prepared")
+        st, listing = self.api(port, "/api/list", {"interface_version": IFACE, "cred": CRED_SCAPE})
+        self.assertEqual(listing["tasks"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
