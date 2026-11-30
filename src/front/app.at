@@ -18,13 +18,14 @@ widget App {
         CloseNewDialog,
         EditNewUrl(str),
         EditNewFilename(str),
+        EditNewChecksumValue(str),
+        PickChecksumAlgo(str),
         SubmitNew,
         RunDetailAction(str),
     }
 
     model {
         var interval int = 1000
-        var running str = "true"
         var dark_mode bool = false
         var accent_color str = "indigo"
     }
@@ -157,6 +158,58 @@ widget App {
                                     text "取消" { style: "text-xs" }
                                 }
                             }
+                            // Optional whole-file checksum: none (default), CRC32 or SHA-256.
+                            row {
+                                style: "w-full items-center gap-2"
+                                text "校验" { style: "text-xs text-muted-foreground shrink-0" }
+                                if .store.new_checksum_algo == "" {
+                                    button {
+                                        onclick: .PickChecksumAlgo("")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                        text "不校验" { style: "text-xs" }
+                                    }
+                                } else {
+                                    button {
+                                        onclick: .PickChecksumAlgo("")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-foreground hover:bg-accent cursor-pointer"
+                                        text "不校验" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.new_checksum_algo == "crc32" {
+                                    button {
+                                        onclick: .PickChecksumAlgo("crc32")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                        text "CRC32" { style: "text-xs" }
+                                    }
+                                } else {
+                                    button {
+                                        onclick: .PickChecksumAlgo("crc32")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-foreground hover:bg-accent cursor-pointer"
+                                        text "CRC32" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.new_checksum_algo == "sha256" {
+                                    button {
+                                        onclick: .PickChecksumAlgo("sha256")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                        text "SHA-256" { style: "text-xs" }
+                                    }
+                                } else {
+                                    button {
+                                        onclick: .PickChecksumAlgo("sha256")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-foreground hover:bg-accent cursor-pointer"
+                                        text "SHA-256" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.new_checksum_algo != "" {
+                                    input {
+                                        value: .store.new_checksum_value
+                                        oninput: .EditNewChecksumValue
+                                        placeholder: "校验值（十六进制）"
+                                        style: "flex-1 h-8 px-3 rounded-md border border-border bg-background text-xs text-foreground outline-none focus:border-primary"
+                                    }
+                                }
+                            }
                             if .store.new_error != "" {
                                 text .store.new_error { style: "text-xs text-destructive" }
                             }
@@ -246,12 +299,19 @@ widget App {
                                     text "剩余时间" { style: "text-xs text-muted-foreground" }
                                     text .store.sel_eta_label { style: "text-xs text-foreground tabular-nums" }
                                 }
+                                if .store.sel_checksum_label != "" {
+                                    row {
+                                        style: "w-full justify-between gap-2"
+                                        text "校验" { style: "text-xs text-muted-foreground shrink-0" }
+                                        text .store.sel_checksum_label { style: "text-xs text-foreground truncate" }
+                                    }
+                                }
                             }
 
                             if .store.sel_error_code != "" {
                                 col {
                                     style: "w-full p-2.5 rounded-lg bg-destructive/10 border border-destructive/30 gap-1"
-                                    text `错误: ${.store.sel_error_code}` { style: "text-xs font-semibold text-destructive" }
+                                    text `错误: ${.store.sel_error_label}` { style: "text-xs font-semibold text-destructive" }
                                     text .store.sel_error_message { style: "text-xs text-destructive break-all" }
                                 }
                             }
@@ -321,6 +381,8 @@ widget App {
         .CloseNewDialog -> { store.CloseNewDialog() }
         .EditNewUrl(v) -> { store.EditNewUrl(v) }
         .EditNewFilename(v) -> { store.EditNewFilename(v) }
+        .EditNewChecksumValue(v) -> { store.EditNewChecksumValue(v) }
+        .PickChecksumAlgo(a) -> { store.PickChecksumAlgo(a) }
         .SubmitNew -> { store.SubmitNew() }
         .RunDetailAction(act) -> { store.RunAction(act) }
     }

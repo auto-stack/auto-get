@@ -264,6 +264,65 @@ pub fn dc_snapshot(source_app_id str, status_tab str, query str, cursor int, lim
 }
 
 pub fn dc_submit(request_id str, url str, filename str) str {
+    return dc_submit_body(request_id, url, filename, "")
+}
+
+// PLAN-006: the same submit with an expected whole-file checksum. The three
+// parameter entry above stays as it was; this one only exists for callers
+// that pass an algorithm explicitly.
+pub fn dc_submit_checked(request_id str, url str, filename str, checksum_algorithm str, checksum_value str) str {
+    let algo str = str_lower(checksum_algorithm)
+    if algo != "crc32" && algo != "sha256" {
+        return err_json("invalid_request", "不支持的校验算法，可选 CRC32 或 SHA-256")
+    }
+    var digits int = 8
+    if algo == "sha256" {
+        digits = 64
+    }
+    if checksum_value.len() != digits {
+        if digits == 8 {
+            return err_json("invalid_request", "CRC32 校验值须为 8 位十六进制")
+        }
+        return err_json("invalid_request", "SHA-256 校验值须为 64 位十六进制")
+    }
+    var i int = 0
+    while i < checksum_value.len() {
+        if str_find("0123456789abcdefABCDEF", checksum_value.substr(i, 1)) < 0 {
+            return err_json("invalid_request", "校验值只能包含十六进制字符")
+        }
+        i = i + 1
+    }
+    // The service must declare the algorithm publicly; an older service would
+    // silently drop the optional field and the UI would trust an unchecked file.
+    let health str = svc_post("/api/health", "{}")
+    if str_find(health, "service_unreachable") >= 0 {
+        return health
+    }
+    if str_find(health, "\"checksum_algorithms\"") < 0 || str_find(health, "\"" + algo + "\"") < 0 {
+        return err_json("checksum_unsupported", "当前下载服务不支持所选校验算法")
+    }
+    return dc_submit_body(request_id, url, filename, ",\"checksum\":{\"algorithm\":\"" + algo + "\",\"value\":\"" + str_lower(checksum_value) + "\"}")
+}
+
+fn str_lower(s str) str {
+    let upper str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let lower str = "abcdefghijklmnopqrstuvwxyz"
+    var out str = ""
+    var i int = 0
+    while i < s.len() {
+        let c str = s.substr(i, 1)
+        let k int = str_find(upper, c)
+        if k >= 0 {
+            out = out + lower.substr(k, 1)
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn dc_submit_body(request_id str, url str, filename str, extra_json str) str {
     let gate = service_gate()
     if gate != "" {
         return gate
@@ -283,7 +342,7 @@ pub fn dc_submit(request_id str, url str, filename str) str {
     if str_find(fname, "/") < 0 && str_find(fname, "\\") < 0 && str_find(fname, ":") < 0 {
         target = join_path(target_dir(), fname)
     }
-    let body = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"request_id\":\"" + json_esc(request_id) + "\",\"url\":\"" + json_esc(url) + "\",\"target\":\"" + json_esc(target) + "\"}"
+    let body = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"request_id\":\"" + json_esc(request_id) + "\",\"url\":\"" + json_esc(url) + "\",\"target\":\"" + json_esc(target) + "\"" + extra_json + "}"
     return svc_post("/api/submit", body)
 }
 

@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -104,6 +105,34 @@ class OriginHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         with self.server.lock:
             self.server.requests.append((path, self.headers.get("Range"), self.headers.get("If-Range")))
+
+        if path.startswith("/range/"):
+            # Standard byte-range semantics with a strong ETag.
+            range_hdr = self.headers.get("Range")
+            if_range = self.headers.get("If-Range")
+            if range_hdr and (if_range is None or if_range == '"fast"'):
+                start_s, _, end_s = range_hdr.removeprefix("bytes=").partition("-")
+                start = int(start_s)
+                end = min(int(end_s), len(BODY) - 1) if end_s else len(BODY) - 1
+                if start <= end:
+                    payload = BODY[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(BODY)}")
+                    self.send_header("ETag", '"fast"')
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                    return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(BODY)))
+            self.send_header("ETag", '"fast"')
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(BODY)
+            self.wfile.flush()
+            return
 
         if path == "/gated.bin":
             range_hdr = self.headers.get("Range")
@@ -340,7 +369,7 @@ class DualTrackTests(unittest.TestCase):
         self.addCleanup(stop)
         return proc
 
-    def start_service(self) -> tuple[subprocess.Popen, int]:
+    def start_service(self, *extra_args: str) -> tuple[subprocess.Popen, int]:
         port_file = self.root / f"svc-{time.time_ns()}.port"
         proc = self._track_proc(
             subprocess.Popen(
@@ -352,6 +381,7 @@ class DualTrackTests(unittest.TestCase):
                     str(self.policy_path),
                     "--bind",
                     "127.0.0.1:0",
+                    *extra_args,
                     "--port-file",
                     str(port_file),
                 ],
@@ -467,6 +497,8 @@ class DualTrackTests(unittest.TestCase):
         page.get_by_role("button", name="已完成", exact=True).click()
         page.get_by_role("button", name="验证宿主", exact=True).click()
         page.get_by_text("sdk-bundle.zip").first.wait_for(timeout=3000)
+        # The failed desktop task leaves once the filtered snapshot arrives.
+        page.get_by_text("broken.tar").first.wait_for(state="detached", timeout=3000)
         self.assertEqual(page.get_by_text("broken.tar").count(), 0)
 
         # Switch status tab to 失败 on verify-host -> empty state renders.
@@ -650,6 +682,246 @@ class DualTrackTests(unittest.TestCase):
         _, _ = self._restart_service_on_port(svc_port)
         page.get_by_role("button", name="重新连接").click()
         page.get_by_text("unknown.bin").first.wait_for(timeout=3000)
+
+    # ---- PLAN-006 V-06: optional checksum through the real Vue and VM front doors
+    #
+    # 64 KiB makes the 512 KiB origin resource split into four segments, so the
+    # checksummed submits below go through the segmented transfer path.
+    SEGMENTED = ("--segment-threshold", str(64 * 1024))
+
+    def _task_by_name(self, svc_port: int, cred: str, name: str) -> dict:
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            st, body = api_post(svc_port, "/api/list", {"interface_version": IFACE, "cred": cred, "limit": 200})
+            if st == 200:
+                for task in body["tasks"]:
+                    if Path(task["managed_target"]).name == name:
+                        return task
+            time.sleep(0.03)
+        self.fail(f"no task named {name}")
+
+    def test_v06_vue_checksum_submit_status_and_failures(self):
+        _, svc_port = self.start_service(*self.SEGMENTED)
+        _, dc_port = self.start_dc_back(svc_port)
+        dc_url = self.start_frontend_proxy(DC_DIST, dc_port)
+        page = self.browser.new_page()
+        self.addCleanup(page.close)
+        page.goto(dc_url, wait_until="domcontentloaded")
+        page.get_by_text("全部下载").first.wait_for(timeout=4000)
+
+        def new_download(url: str, algorithm: str | None, value: str | None) -> str:
+            page.get_by_role("button", name="新建下载").click()
+            page.get_by_placeholder("输入 HTTP/HTTPS 下载链接").fill(url)
+            self.assertEqual(page.get_by_placeholder("校验值（十六进制）").count(), 0)
+            if algorithm:
+                page.get_by_role("button", name=algorithm, exact=True).click()
+                page.get_by_placeholder("校验值（十六进制）").fill(value)
+            name = url.rsplit("/", 1)[-1]
+            page.get_by_role("button", name="开始下载").click()
+            page.get_by_text(name).first.wait_for(timeout=4000)
+            return name
+
+        # A correct SHA-256 (typed uppercase, stored lowercase) on a segmented download.
+        name = new_download(f"{self.origin_url}/range/v06-ok.bin", "SHA-256", BODY_SHA256.upper())
+        page.get_by_text(f"SHA-256 {BODY_SHA256}").first.wait_for(timeout=4000)
+        task = self._task_by_name(svc_port, CRED_DESKTOP, name)
+        done = self.wait_task_state(svc_port, CRED_DESKTOP, task["task_id"], {"completed"})
+        self.assertEqual(done["checksum"], {"algorithm": "sha256", "value": BODY_SHA256})
+        self.assertEqual(hashlib.sha256(Path(done["managed_target"]).read_bytes()).hexdigest(), BODY_SHA256)
+        bounded = [r for (_, r, _) in self.origin.requests if r and not r.endswith("-") and r != "bytes=0-0"]
+        self.assertEqual(len(bounded), 4, "four bounded segment requests")
+
+        # A wrong CRC32 fails with a named error, nothing is published, the UI says so.
+        name = new_download(f"{self.origin_url}/range/v06-bad.bin", "CRC32", "00000000")
+        page.get_by_text("CRC32 00000000").first.wait_for(timeout=4000)
+        page.get_by_text("校验不匹配，文件未发布（checksum_mismatch）").first.wait_for(timeout=4000)
+        task = self._task_by_name(svc_port, CRED_DESKTOP, name)
+        failed = self.wait_task_state(svc_port, CRED_DESKTOP, task["task_id"], {"failed"})
+        self.assertEqual(failed["error_code"], "checksum_mismatch")
+        self.assertFalse(Path(failed["managed_target"]).exists())
+        self.assertEqual(failed["checksum"], {"algorithm": "crc32", "value": "00000000"})
+
+        # Without an algorithm the submit keeps the three-parameter proxy entry.
+        name = new_download(f"{self.origin_url}/range/v06-plain.bin", None, None)
+        task = self._task_by_name(svc_port, CRED_DESKTOP, name)
+        done = self.wait_task_state(svc_port, CRED_DESKTOP, task["task_id"], {"completed"})
+        self.assertIsNone(done.get("checksum"))
+        page.get_by_text(name).first.click()
+        page.get_by_text("任务详情").wait_for(timeout=2000)
+        self.assertEqual(page.get_by_text("校验", exact=True).count(), 0)
+
+        # Malformed expectations are rejected by the proxy before any submit.
+        for payload in (
+            {"checksum_algorithm": "md5", "checksum_value": "0" * 32},
+            {"checksum_algorithm": "crc32", "checksum_value": "0" * 7},
+            {"checksum_algorithm": "sha256", "checksum_value": "z" * 64},
+        ):
+            st, res = api_post(
+                dc_port,
+                "/api/dc/submit_checked",
+                {"request_id": "v06-shape", "url": f"{self.origin_url}/range/never.bin", "filename": "never.bin", **payload},
+            )
+            doc = json.loads(res) if isinstance(res, str) else res
+            self.assertEqual(doc.get("error"), "invalid_request", payload)
+        self.assertFalse((self.dc_dir / "never.bin").exists())
+
+    def test_v06_vm_checksum_submit_through_vm_front_door(self):
+        _, svc_port = self.start_service(*self.SEGMENTED)
+        _, dc_port = self.start_dc_back(svc_port)
+        mcp_port = pick_free_port()
+        env = {
+            **os.environ,
+            "AUTOUI_MCP_PORT": str(mcp_port),
+            "AUTO_HTTP_PORT": str(dc_port),
+            "AUTO_HTTP_BASE": f"http://127.0.0.1:{dc_port}",
+            "AUTO_VM_MERGE": "0",
+            "AUTO_BACKEND_IMPL": "vm",
+        }
+        vm_proc = self._track_proc(
+            subprocess.Popen(
+                [str(AUTO_BIN), "run", "-r", "vm", "--server", "vm", "--no-merge", "-B", str(dc_port)],
+                cwd=str(ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        )
+
+        def mcp(tool: str, arguments: dict) -> str:
+            conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=8)
+            try:
+                conn.request(
+                    "POST",
+                    "/mcp",
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}).encode("utf-8"),
+                    {"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+            finally:
+                conn.close()
+            return "".join(part.get("text", "") for part in doc["result"]["content"])
+
+        def eventually(action, timeout=7.0):
+            deadline = time.monotonic() + timeout
+            last = ""
+            while time.monotonic() < deadline:
+                if vm_proc.poll() is not None:
+                    self.fail("VM process exited early")
+                try:
+                    mcp("autoui_snapshot", {})
+                    last = action()
+                    if last:
+                        return last
+                except Exception as exc:  # noqa: BLE001 - the tree repaints between calls
+                    last = str(exc)
+                time.sleep(0.1)
+            self.fail(f"element not found: {last}")
+
+        def find(kind: str, label: str) -> str:
+            text = mcp("autoui_find", {"kind": kind, "label": label})
+            # The innermost match is the element itself.
+            hits = re.findall(rf"\b{kind} (vnode_\d+) \{{[^\n]*", text)
+            if not hits:
+                return ""
+            return hits[-1]
+
+        def press(kind: str, label: str):
+            mcp("autoui_action", {"element_id": eventually(lambda: find(kind, label)), "action": "press"})
+
+        def type_into(kind: str, label: str, text: str):
+            mcp("autoui_type", {"element_id": eventually(lambda: find(kind, label)), "text": text})
+
+        eventually(lambda: "全部下载" in mcp("autoui_snapshot", {}) and "ok")
+
+        def submit(url: str, algorithm: str, value: str):
+            press("button", "新建下载")
+            type_into("input", "输入 HTTP/HTTPS 下载链接", url)
+            press("button", algorithm)
+            type_into("input", "校验值（十六进制）", value)
+            press("button", "开始下载")
+
+        submit(f"{self.origin_url}/range/v06-vm-ok.bin", "SHA-256", BODY_SHA256)
+        task = self._task_by_name(svc_port, CRED_DESKTOP, "v06-vm-ok.bin")
+        done = self.wait_task_state(svc_port, CRED_DESKTOP, task["task_id"], {"completed"})
+        self.assertEqual(done["checksum"], {"algorithm": "sha256", "value": BODY_SHA256})
+        eventually(lambda: f"SHA-256 {BODY_SHA256}" in mcp("autoui_snapshot", {}) and "shown")
+
+        submit(f"{self.origin_url}/range/v06-vm-bad.bin", "CRC32", "00000000")
+        task = self._task_by_name(svc_port, CRED_DESKTOP, "v06-vm-bad.bin")
+        failed = self.wait_task_state(svc_port, CRED_DESKTOP, task["task_id"], {"failed"})
+        self.assertEqual(failed["error_code"], "checksum_mismatch")
+        self.assertFalse(Path(failed["managed_target"]).exists())
+        eventually(lambda: "校验不匹配，文件未发布（checksum_mismatch）" in mcp("autoui_snapshot", {}) and "shown")
+        self.assertIn("CRC32 00000000", mcp("autoui_snapshot", {}))
+
+    def test_v06_legacy_service_declines_checksum_and_keeps_plain_downloads(self):
+        seen = []
+
+        class LegacyServiceHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                seen.append(self.path)
+                if self.path == "/api/health":
+                    # The v0.3 health body: no capability declared.
+                    body = {"status": "ok", "interface": "downloads.fpack/1"}
+                else:
+                    body = {"ok": True, "created": True, "task": {"task_id": "tsk_legacy"}}
+                # Compact JSON, as the real service serializes it.
+                raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+        legacy = ThreadingHTTPServer(("127.0.0.1", 0), LegacyServiceHandler)
+        w = threading.Thread(target=legacy.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        w.start()
+        self.addCleanup(legacy.server_close)
+        self.addCleanup(w.join)
+        self.addCleanup(legacy.shutdown)
+        legacy_port = legacy.server_port
+
+        port = pick_free_port()
+        env = {
+            **os.environ,
+            "AUTO_HTTP_PORT": str(port),
+            "DOWNLOADS_SERVICE_URL": f"http://127.0.0.1:{legacy_port}",
+            "DOWNLOADS_FP_CRED": CRED_DESKTOP,
+            "DOWNLOADS_TARGET_DIR": str(self.dc_dir),
+        }
+        self._track_proc(
+            subprocess.Popen(
+                [str(AUTO_BIN), "service", "--server", "vm", "-B", str(port)],
+                cwd=str(ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        )
+        wait_http_ready(port, "/api/dc/health")
+
+        def call(path, payload):
+            _st, res = api_post(port, path, payload)
+            return json.loads(res) if isinstance(res, str) else res
+
+        checked = {"request_id": "legacy-1", "url": f"{self.origin_url}/legacy.bin", "filename": "legacy.bin"}
+        res = call("/api/dc/submit_checked", {**checked, "checksum_algorithm": "crc32", "checksum_value": "89abcdef"})
+        self.assertEqual(res.get("error"), "checksum_unsupported")
+        self.assertEqual(res.get("ok"), False)
+        self.assertEqual([p for p in seen if p == "/api/submit"], [], "no submit reached the legacy service")
+        # An ordinary download still goes through.
+        res = call("/api/dc/submit", checked)
+        self.assertEqual(res.get("created"), True)
+        self.assertEqual(seen.count("/api/submit"), 1)
 
     def _restart_service_on_port(self, port: int):
         port_file = self.root / f"svc-re-{time.time_ns()}.port"

@@ -47,6 +47,12 @@ pub fn dc_submit(request_id str, url str, filename str) str {
     return db.dc_submit(request_id, url, filename)
 }
 
+// PLAN-006: submit with an expected whole-file checksum.
+#[api(method = "POST", path = "/api/dc/submit_checked")]
+pub fn dc_submit_checked(request_id str, url str, filename str, checksum_algorithm str, checksum_value str) str {
+    return db.dc_submit_checked(request_id, url, filename, checksum_algorithm, checksum_value)
+}
+
 #[api(method = "POST", path = "/api/dc/action")]
 pub fn dc_action(task_id str, action str) str {
     return db.dc_action(task_id, action)
