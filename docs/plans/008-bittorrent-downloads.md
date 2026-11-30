@@ -1,0 +1,132 @@
+---
+plan_id: PLAN-008
+status: drafting
+feature_name: AutoGet BitTorrent 首版
+author: [Codex]
+created_at: 2026-12-01
+updated_at: 2026-12-01
+plan_revision: 1
+current_step: 0
+total_steps: 8
+depends_on: [PLAN-002, PLAN-003, PLAN-004, PLAN-006]
+supersedes_spec_components: [docs/specs/downloads-service.md, docs/specs/download-center-and-featurepack.md]
+new_spec_components: []
+touched_goals: []
+---
+
+# PLAN-008 · AutoGet BitTorrent 首版
+
+## 0. 变更摘要
+
+在下载中心加入 BitTorrent v1 下载。用户可打开 `.torrent` 或粘贴 `btih` magnet，确认文件范围后提交。AutoGet 用同一个任务 ID 贯穿元数据获取、传输、恢复、校验和发布。
+
+## 1. 目标
+
+- 接受 `.torrent` 和 magnet。显示文件名及大小，用户确认后按选择传输并发布；单文件和多文件均使用一条任务。
+- 在同一服务和队列中提供进度、暂停、继续、取消及重启恢复。引擎校验 piece 完整性，发布时核对选中文件与已验证的结果。
+- 多文件作为一个目录发布，冲突时保留既有内容。默认完成即停止做种，确认页说明传输过程中可能向同伴分享片段。
+- 首版以 AutoGet 下载中心的 Windows 运行链为范围。做种设置、BitTorrent v2/hybrid、CLI 和其他 App 的 BT 入口、HLS/DASH 分别沿路线图安排。
+
+## 2. 架构方案
+
+AutoGet 继续管理任务 ID、授权目录、SQLite 记录、调度、状态和最终发布。新增 BitTorrent 引擎适配层，首选由服务管理独立 aria2c worker。引擎处理 peer 传输及 piece 校验，AutoGet 持久保存受管任务与 worker 任务的关联。元数据准备先经过确认与路径校验，再进入文件传输。
+
+实现和复审顺序使用 `D:/autostack/auto-get` 独立 clone 的 `main`，遵循 AutoOS AGENTS §2.1 的单写入者交付方式。实施前回读该仓基线及与 GET-007 的共享文件变化。T-01 可在独立夹具中推进，不占用 GET-007 的真实桌面验收入口。
+
+## 3. 技术栈
+
+沿用 AutoGet Rust、Tokio、SQLite 和下载中心受管代理。aria2 是候选引擎，手册所列元数据获取、文件选择、会话恢复和完成后做种选项由 T-01 在目标 Windows 产物上验证。显式固定 worker 版本、摘要和分发材料，准备 Windows dev 构建及受控 BitTorrent 夹具。 [aria2 官方手册](https://aria2.github.io/manual/en/html/aria2c.html) · [aria2 源码与发布信息](https://github.com/aria2/aria2)
+
+## 4. 需求分析与背景调查
+
+- AutoGet 本地基线 `43eb78f5d80d15222619d5e33b1f2a0b1df56c01`。[GET-006](archived/006-http-single-file-parallel-ranges.md) 已归档，交付 HTTP 分片恢复与发布证据。[GET-007](007-browser-download-handoff.md) 的 T-01–03 已有交付记录，最后一份回执仍等待解锁后的正式桌面点击验收。BT 执行使用同仓新基线，其功能验收不消费浏览器交接协议。
+- [服务规范 v0.5](../specs/downloads-service.md) 中任务记录已含 `source_type`、owner、版本、暂存与发布意图。[service.rs](../../src/service.rs) 的任务调度和启动目前按 HTTP origin 及 URL 解析。新增协议须明确调度及分派，并兼容旧记录。
+- [store.rs](../../src/store.rs) 的 `recover_on_startup` 与 [publish.rs](../../src/publish.rs) 的 `publish_staged`、`resolve_pending_publish` 可作为状态及安全发布参考。现有 HTTP 文件级发布证据需要验证如何扩展到 BT 多文件目录。
+- [下载产品架构](../design/auto-get-download-architecture.md) 已把 BT 列为可独立验证的引擎，首选 aria2，目标包括选文件、恢复、多文件发布及后续做种策略。
+- 用户此前明确要求未来支持 BitTorrent，并于 2026-12-01 要求继续规划下一项。本轮授权建立 GET-008 草案。分发合规、Windows worker 准入和恢复细节由 T-01 用可复跑实验定案。
+
+## 5. 详细设计
+
+### 5.1 导入和文件选择
+
+- `.torrent` 通过下载中心明确选取，受管代理按元数据字节传给服务。magnet 先在任务自有暂存区获取元数据，核对 v1 info hash，展示文件明细后再接受用户选择。等待选择时只保留受限的准备状态，确认后进入载荷队列。取消、元数据超时或格式错误有确定终态，作用范围仅为该任务的准备数据。
+- 启动载荷传输前验证完整清单，包括未选中文件在边界 piece 中可能涉及的写入。禁止绝对路径、父目录逃逸、Windows 保留名、大小写归一冲突及可重解析路径。冻结 AutoGet 校验清单与 worker 实际采用的路径序列，存在重复或歧义字段时拒绝。保存根经过现有目录 policy 校验，worker 只写任务自有暂存，传输及发布均不追随链接。
+- 首版支持范围由 T-01 固定。记录元数据请求体、文件数、文件长度和选中总量上限，以及跨文件 piece、暂存开销和可用空间的预算。输入越界、容量不足、版本不支持、引擎不可用分别具名，作出错误裁决后无后台载荷传输。
+
+### 5.2 引擎、状态和恢复
+
+- 复用 AutoGet 的所有者、活动任务槽、状态及回执。BT 的同伴和元数据限额单独明确，不沿用 HTTP 每 origin 或每文件分片数。进度按选中文件聚合，同一个任务 ID 对齐准备、传输及结果，重放提交按主体与规范化输入幂等。
+- AutoGet 管理受信的 worker 执行件和生命周期。若使用 RPC，仅服务通过已核验的本机受管通道操作，凭据与 FeaturePack 凭据各自隔离。端口抢占、进程退出、服务关闭和重启后旧 worker 的归属均有可观测判定，退出只回收自己启动的进程。公开 API 和下载中心仅暴露稳定任务身份与必要进度。
+- 服务持久化 info hash、元数据身份、确认文件集合、暂存及 worker 恢复证据。服务或 worker 重启后核对这些证据，保留有效片段并校验残留数据，恢复同一任务。暂停后不继续调度；取消回收其自有准备数据及 worker 状态；迟到事件按任务版本拒绝。暂存证明缺失时具名失败或安全重新排队，由 T-01 冻结各分支。
+- 首版默认禁止完成后做种。实际传输前提示下载中的 peer 上传可能性。T-01 验证公开 magnet 的对等方发现方式和 private torrent 限制。测试使用受控 swarm 并监测实际连接。
+
+### 5.3 校验与安全发布
+
+- 服务由引擎的完整性结果和独立选中文件清单共同裁决完成，核对所有选中文件的路径、长度及相应 piece 结果。存在边界 piece 时，未选中文件的临时内容留在受管暂存区。
+- 同卷准备经验证的发布对象。多文件把选中集合整体发布到一个目标目录，单文件沿既有不覆盖合同。Windows 下的原子无覆盖发布和发布后未落库的恢复是 T-01 的必测路径。已有目标、未完成或异常恢复时可区分自有与外来结果，任务只有发布成功后才标记完成。
+- 下载中心增加添加种子、选择文件和任务详情，已完成的单文件或目录沿现有入口定位。保留 HTTP(S) 下载、GET-007 浏览器交接、Explorer 权限与旧客户端的原有调用路径。旧服务通过能力发现保持普通下载入口可用。
+
+### 规范增量
+
+| delta_id | 动作 | 目标 | 交付后规则 | 验收 |
+|---|---|---|---|---|
+| SD-01 | modify | `docs/specs/downloads-service.md` | 增加 BT v1 能力、元数据及文件选择、授权与引擎生命周期、重启恢复、多文件安全发布。 | AC-01–05 |
+| SD-02 | modify | `docs/specs/download-center-and-featurepack.md` | 记录下载中心的 BitTorrent 添加、文件选择、单任务展示、做种默认及最终文件定位。 | AC-01、AC-03、AC-05 |
+
+## 6. 测试设计
+
+用例待实现与执行。T-01 首先构建单机小型 tracker 和已知字节的 seed，隔离公网 peer 和 Web seed，确保测试能区分元数据流量、未选文件的边界 piece、实际载荷与上传。使用预构建的服务、worker 和前端执行件。用受控屏障触发暂停、退出、失败及发布窗口，新增用例逐例计时，日常单例控制在 10 秒内。测试根与实际用户配置分离。
+
+| 用例 | owner_stage / AC | 入口与判定 |
+|---|---|---|
+| V-01 | work / AC-01 | 真实 `.torrent` 与私有回环 magnet 分别获取同一清单。确认前零文件载荷，同一导入重放只有一条任务。 |
+| V-02 | work / AC-02 | 导入包含非法及冲突路径、歧义路径字段、超预算声明或不支持版本的元数据。确认拒绝发生在 worker 文件写入和最终发布之前。对比合法嵌套清单。 |
+| V-03 | work / AC-02、AC-03 | 受控 swarm 下选择部分文件，覆盖跨文件 piece、暂停、继续、取消、杀 worker 和服务重启。记录实际传输、同一任务 ID、有效片段复用、片段损坏后的修复及晚到事件裁决。 |
+| V-04 | work / AC-04 | 单文件和多文件分别核对最终 bytes 与可定位路径，植入已有同名目标、校验损坏与发布窗口进程退出。确认无覆盖、无部分最终目录、无错误的完成回执。 |
+| V-05 | work / AC-03、AC-05 | Windows 下载中心真实导入、选择和定位，验证完成后停止做种及已有进程不被占用处理误停。旧服务/旧库、HTTP 分片、Explorer、浏览器交接和 CLI 按真实对应入口回归。 |
+
+## 7. 验收标准
+
+| ID | owner_stage | 验收 |
+|---|---|---|
+| AC-01 | work | V-01、V-05 证明两种导入路径、确认前无载荷以及独立用户意图与重放去重。 |
+| AC-02 | work | V-02、V-03 证明清单准入、边界 piece 处理和资源预算。 |
+| AC-03 | work | V-03、V-05 证明可恢复暂停/退出及受管 worker 生命周期，完成后停止做种。 |
+| AC-04 | work | V-04 证明选中文件校验、可定位的不覆盖发布及异常恢复。 |
+| AC-05 | work | V-05 证明 Windows 正式入口及 HTTP、旧库和 FeaturePack 兼容。 |
+| AC-06 | review | 绑定代码、worker 和规范增量复审，重点复验输入、进程归属、持久化与发布。 |
+| AC-07 | merge | 核验分发材料与版本、合入已审规范、归档并清理。 |
+
+## 8. 执行步骤
+
+有原生 TODO 工具时，实施前登记这些任务。T-01 是当前首项，输出可复跑探针和明确的 Windows 交付边界。
+
+- [x] T-01 验证 Windows 引擎与发布前置
+  - owner_stage: work。核对 aria2 候选产物的版本、来源和分发材料，验证元数据分离、边界 piece、部分片段恢复、worker 归属、多文件无覆盖发布与 GUI 导入接缝。冻结资源上限、发现策略和失败裁决，交 AC-01–05 的可行性决策。
+  - 证据（2026-12-01）：引擎固定为 aria2 **1.37.0 win-64bit-build1**（`aria2-1.37.0-win-64bit-build1.zip` sha256 `67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288`；`aria2c.exe` sha256 `be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2`，`--version` 报 BitTorrent/Metalink/Async DNS，GPLv2，包内含 `COPYING`）。
+    探针与受控夹具位于 `D:/autostack/plan-artifacts/plan-008/t01/fixture/`：`bencode.py` `d73d3d49`、`build_fixture.py` `30b403f5`、`tracker.py` `08fa67c3`、`probe.py` `903ade56`、`probe_rpc.py` `00fadd2a`、`probe_rpc2.py` `476d4678`、`probe_rpc3.py` `34fd2c9a`（sha256 前缀）；夹具为 32 KiB piece 的多文件（100 KiB/40 KiB/7 KiB，跨文件 piece）与单文件（150123 B）v1 private torrent 加单机 tracker，无公网 peer。
+    CLI 结论：`metadata` 场景 magnet + `--bt-metadata-only --bt-save-metadata` 得 `660cacc2…torrent`，载荷文件 0 个，证明确认前零载荷；`select`/`boundary` 场景 `--select-file=2` 目标 40960 B sha256 `9508e7a5…` 与夹具一致，但 aria2 **同时预分配了未选文件**（`episode-01.bin` 102400 B、`readme.txt` 7168 B 为占位内容，sha256 与夹具不符）——因此发布必须只搬选中文件，未选占位不得进入结果；`resume` 场景限速中途 kill 后重跑，终值 sha256 `cd60f17d…` 与夹具一致；`seedstop` 场景 `--seed-time=0` 完成后进程退出码 0；`noclobber` 场景目标已存在时 aria2 以退出码 13 拒绝且既有 24 B 文件未被改动。
+    RPC 结论（服务采用的通道）：`--enable-rpc --rpc-listen-all=false --rpc-secret=<随机>` 仅回环可用；`aria2.tellStatus` 提供 `status/completedLength/totalLength/files[].selected/numSeeders/connections/downloadSpeed`；`forcePause`→`unpause` 期间 `completedLength` 保留；**完成后 worker 不会自行退出**，须服务侧 `aria2.shutdown` 或回收自有子进程；magnet 元数据经 `aria2.addUri([[magnet]], {"bt-metadata-only":"true","bt-save-metadata":"true"})` 2.5 s 完成并落盘同名 `.torrent`，回算 infohash 与 btih 一致且载荷目录为空；跨 worker 恢复实测 `probe_rpc3` 首个 worker 暂停在 16384 B，新 worker 首轮 `completedLength` 即 16384 → 复用了 `.aria2` 控制文件的已校验片段，最终 sha256 `cd60f17d…` 一致。
+    冻结裁决：① 引擎为受管 aria2c 子进程，每任务一个，端口与 RPC 密钥随机、仅回环、退出只回收本服务启动的 PID；② 元数据走 `bt-metadata-only`，确认前不写载荷；③ 选择用 1-based `select-file`，结果以脚本自行核验的 piece 哈希为准而非 aria2 的目录内容；④ 完成后由服务 shutdown 并等待退出，禁止做种（`seed-time=0`）；⑤ 资源上限从 AutoGet 调度读取，worker 侧使用 `--max-overall-download-limit` 等显式参数，不沿用 HTTP 每 origin/每文件预算；⑥ 分发材料为官方 zip + 固定摘要 + 包内 `COPYING`（GPLv2，附源码来源链接），由 T-07/AC-07 复核。
+- [ ] T-02 接入元数据准入与选文件
+  - owner_stage: work。依赖 T-01。以新 BT 输入和现有鉴权链处理导入、去重、路径和资源预算，建立待确认状态。走 V-01、V-02。
+- [ ] T-03 接入调度、worker 和重启恢复
+  - owner_stage: work。依赖 T-02。扩展 `src/service.rs` 与 `src/store.rs` 的协议分派、任务槽、持久身份和恢复。走 V-03、V-05 的进程控制路径。
+- [ ] T-04 核验完整性并发布
+  - owner_stage: work。依赖 T-02、T-03。在 `src/publish.rs` 或相邻 BT 发布模块落地真实字节和清单校验，覆盖发布冲突和中断。走 V-04。
+- [ ] T-05 接入 Windows 下载中心
+  - owner_stage: work。依赖 T-02–04。改 `src/front/app.at`、`src/front/downloads_store.at` 和 `src/back/`，完成导入、选文件、状态、说明和定位。
+- [ ] T-06 回归并提交执行证据
+  - owner_stage: work。依赖 T-03–05。执行 V-01–05，复跑既有 `tests/test_service.py`、`tests/test_cli.py` 和预构建 `tests/test_dual_track.py`，记录进程、输入、字节证明和计时。
+- [ ] T-07 复审引擎和发布
+  - owner_stage: review。依赖 T-06。复核版本、资源、拒绝/崩溃窗口、旧客户端及 SD-01/02，交 AC-06。
+- [ ] T-08 合入规范并归档
+  - owner_stage: merge。依赖 T-07。核对组合发布件和分发材料，合入已审规范，更新路线图并归档，交 AC-07。
+
+## 9. 复审记录
+
+- 2026-12-01 · stage new · PLAN-008 r1 · outcome pass · 已检查当前服务、旧库和发布模块、GET-007 联合验收状态、官方引擎文档。next work T-01。验证方案待执行。
+
+## 10. 待澄清事项
+
+- T-01 先冻结 Windows 可交付引擎、资源上下限及多文件发布原语。引擎生命周期、暂存隔离和崩溃恢复需有真实探针证据才可开始依赖实现。若能力不足，在该任务中记录缺口与可复验的替代方案。
