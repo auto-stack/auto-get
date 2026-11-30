@@ -141,12 +141,13 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
     - 接受：记录 `seen → accepting → prepared → browser_cancelled → confirmed`；源站先见浏览器传输在 300000 字节处连接断开，再见 AutoGet 的范围探测与完整 1200000 字节；服务恰一个任务（`source_app_id=autoscape`、`request_id=handoff:<id>`、`owner_principal=auto-scape`、`completed`）；文件与源站逐字节一致。进程 4.21 s。
     - 拒绝：记录 `seen → released → finished`；服务零任务；浏览器独自完成 1200000 字节，文件一致。进程 6.80 s。
     - 服务未启动：记录 `seen → released → finished`；浏览器独自完成，文件一致。进程 6.39 s。
+  - 重启恢复（2026-12-01，AutoScape `57039ed`，真实服务；脚本 `t03/recover_joint.py`）：前一进程停在 `browser_cancelled` 后退出，重启的 AutoScape 记 `recovered_confirmed`，服务新建唯一任务并完成，文件一致（进程 5.53 s）；停在 `prepared` 且无浏览器停止记录时记 `recovered_closed`，服务放弃意图，无任务、无文件、零传输（进程 4.25 s）。
 - [ ] T-04 走通真实联合下载和定位
   - owner_stage: work。依赖 T-02、T-03。用正式 Windows 启动方式完成 V-01、V-04、V-05，核对任务 ID、来源、文件和浏览器状态。
   - 部分证据（未完成）：见 T-03 的无桌面输入联合验证（覆盖 V-04 的任务 ID、来源与文件字节，V-01 的拒绝后浏览器完成、AutoGet 零任务）。未完成部分：经 AutoOS 桌面正式启动 AutoScape 并取得宿主投递的配置（依赖 AutoUI PLAN-135 合入后的桌面构建）、真实鼠标点击（工作站自 2026-12-01 01:05 起锁屏）、V-05 的错误服务与旧能力。
 - [ ] T-05 验证中断与重启并提交证据
   - owner_stage: work。依赖 T-02–04。复跑 V-02、V-03 和既有服务/FeaturePack 兼容，记录实际配置、进程与执行时间，交 AC-01–04。
-  - 部分证据（未完成）：服务侧 V-02、V-03 与兼容回归已在 T-02 提交 `b2c64c1` 上执行（见 §9 计时表）。真实 AutoScape 的中断与重启路径待 T-03、T-04。
+  - 部分证据（未完成）：服务侧 V-02、V-03 与兼容回归已在 T-02 提交 `b2c64c1` 上执行（见 §9 计时表）；宿主重启恢复见 T-03 的真实服务验证；浏览器侧进程退出与关闭 WebView 的传输终止见 T-01 的 F08、F09。仍缺：在真实 AutoScape 中关闭页签/退出进程并以真实服务复跑 V-03、真实输入，以及 V-05 的桌面组合核对。
 - [ ] T-06 复审交接及规范增量
   - owner_stage: review。依赖 T-05。复查丢失确认、重复请求、非受管服务和真实桌面结果，交 AC-05。
 - [ ] T-07 准备组合交付并归档
@@ -199,4 +200,6 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - 解除条件（任选其一，需用户决定）：
     1. 扩展本目标授权，由同一目标在 AutoScape（原生入口、确认界面、回退与交接记录）、AutoUI/AutoOS（可信通道、进程身份、主体签发与组合 pin）各自立项并交付，然后回到 T-03；
     2. 由各仓 owner 分别交付上述三项，交付后以同一目标 `/goal finish plan 007` 继续 T-03。
+- **等待（2026-12-01 01:05 起）**：工作站处于锁屏，真实鼠标注入无法生效。T-04 的正式桌面启动与真实点击验收（V-01、V-04、V-05）需要桌面保持解锁。已完成的替代证据见 T-03（无桌面输入的真实服务联合验证）。另有两条修正：拒绝路径不再用 `Handled=false`（实测 WebView2 自身流程不采用宿主路径，文件会落到用户默认下载目录），改为宿主保持接管并完成延迟，由浏览器继续写入交接目录；下载目标路径须按平台分隔符拼写。
+- 环境：2026-12-01 01:40 D: 盘写满（681 GB，100%），导致一次 AutoUI 测试构建失败；已删除本目标在 `.wt/ui-135` 的构建产物（8.3 GB），`D:/autostack/.wt/scape-015/auto-scape/target`（7.7 GB）仍保留供联合验证复跑，归档时清理。
   - 交付 AutoScape 侧时须遵循 §8 T-01 的冻结规则：`Cancel` 后等到 `Interrupted/USER_CANCELED` 再 `confirm`；延迟对象必须存活到决定作出；无手势的脚本下载不能作为验收输入。
