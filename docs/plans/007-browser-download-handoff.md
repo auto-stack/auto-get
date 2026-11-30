@@ -176,6 +176,8 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
     | `HandoffTests.test_handoff_expired_intent_refuses_late_confirm` | 窗口内确认成功、窗口外确认 409 `handoff_expired` 且重放准备不重开；健康报告生效的窗口 | dev 服务 | 1.09 | Pass |
     | `HandoffTests.test_handoff_survives_restart_and_lost_responses` | 丢失准备响应后重启、丢失确认响应后重启，`get` 与重放收敛到同一任务，文件逐字节一致，列表仅一个任务 | dev 服务 | 1.19 | Pass |
 
+- `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 1 | from: drafting | to: executing | status: executing | outcome: blocked | worktree: D:/autostack/auto-get | commit: 3764c91 | next: user`
+
 ## 10. 待澄清事项
 
 - T-01 先证明锁定的 WebView2 实际运行时可以正向区分可转交下载，给出浏览器原传输停止的可观测证据，以及重启不丢失用户意图的方案。
