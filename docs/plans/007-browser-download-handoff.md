@@ -178,6 +178,8 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 
 - `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 1 | from: drafting | to: executing | status: executing | outcome: blocked | worktree: D:/autostack/auto-get | commit: 3764c91 | next: user`
 
+- `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 2 | from: executing | to: executing | status: executing | outcome: waiting | worktree: D:/autostack/auto-get | commit: 1e0d464 | next: user`
+
 ## 10. 待澄清事项
 
 - T-01 先证明锁定的 WebView2 实际运行时可以正向区分可转交下载，给出浏览器原传输停止的可观测证据，以及重启不丢失用户意图的方案。
