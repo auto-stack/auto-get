@@ -1,12 +1,13 @@
 # AutoGet 后台下载服务规范（downloads-service）
 
-Status: v0.3 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`) and [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (hosted entry).
+Status: v0.4 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`), [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (hosted entry) and [PLAN-006](../plans/archived/006-http-single-file-parallel-ranges.md) (conditional parallel ranges, per-segment resume, optional whole-file checksums, evidence-backed publish).
 
 ## 1. 定位与运行模式
 
 `downloads-service` 是 AutoGet 的单用户 loopback、单实例、SQLite 持久化后台下载服务，接口版本为 `downloads.fpack/1`。
 
-- **独立启动参数（保持 v0.2 语义逐字不变）**：`--data-dir <DIR> --policy <PATH> [--bind 127.0.0.1:0] [--max-global 4] [--max-per-origin 2] [--port-file <PATH>]`。
+- **独立启动参数（v0.2 参数语义逐字不变）**：`--data-dir <DIR> --policy <PATH> [--bind 127.0.0.1:0] [--max-global 4] [--max-per-origin 2] [--port-file <PATH>]`。
+- **分片传输参数（PLAN-006，全部可省略，默认即生产值）**：`[--segment-threshold 16777216] [--max-segments 4] [--max-requests-global 16] [--max-requests-origin 8]`，单位为字节、个数。`--segment-threshold` 是启用分片的最小资源长度，`--max-segments` 是单任务分片上限（夹取到 1–16），两个 `--max-requests-*` 是全局与每来源在途数据请求上限（最小 1）。托管模式不接受任何命令行参数，固定使用以上默认值。
 - **托管启动（AutoUI daemon 宿主）**：仅当进程环境 `DOWNLOADS_HOSTED` 非空时进入，且其值必须恰为 `1`；空值仍按独立入口处理。
   - 必填项全部来自进程环境（`apps.manifest` 的 `daemon.env` 字面量 + `env_port` 键）：`DOWNLOADS_SERVICE_PORT`（清单 `env_port`，1–65535）、`DOWNLOADS_DATA_DIR`（SQLite 与 `service.lock` 所在数据根，须与清单 `data_root` 一致）、`DOWNLOADS_POLICY`（须为启动时可读、可解析的 policy 文件）。
   - 路径值由服务展开 `%VAR%`、`$VAR`、`${VAR}`；展开后仍含变量或不是绝对路径即拒绝。
@@ -20,6 +21,8 @@ Status: v0.3 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 ## 2. 数据模型与状态机
 
 每条任务记录包含：`seq`（单调自增）、`task_id`、`owner_principal`、`source_app_id`、`request_id`、`source_type`、`source_ref`、`origin_key`、`managed_target`、`state`、`bytes_written`、`total_bytes`、`etag`、`part_path`、`version`、`error_code`、`error_message`、`created_at`、`updated_at`。
+- **PLAN-006 增量**：`checksum_algo` / `checksum_value`（提交时给定的预期整文件校验，规范化为小写十六进制；JSON 中为 `checksum: {"algorithm","value"}`，缺省为 `null`）、`transfer_gen`（传输代次，每次回退单连接加一，JSON 同名暴露）、`evidence`（该任务的发布是否要求发布证据；PLAN-006 起创建的任务均为 1，旧行为 0）、发布意图三列 `publish_part` / `publish_total` / `publish_identity`（仅在一次发布的“意图已记录、完成记录未写”窗口内非空，不对外暴露）。分片任务的 `part_path` 是暂存目录（`<目标目录>/.auto-get-<task_id>/`，内含 `seg-<序号>` 与组装文件 `assemble.part`），单连接任务仍是单个 `.part` 文件。
+- **`segments` 表（PLAN-006）**：`(task_id, idx)` 为主键，`gen`、`start_byte`、`end_byte`（含端点）为规划区间，`persisted` 是已同步到磁盘并落库的字节数，也是恢复时唯一可信的长度。
 
 - 状态集合：`queued`、`resolving`、`running`、`verifying`、`completed`、`paused`、`failed`、`canceled`。
 - 乐观并发控制：进度与状态流转均校验 `WHERE task_id = ? AND version = ?` 并递增 `version`，过时版本事件返回冲突错误且不覆盖状态。
@@ -27,19 +30,29 @@ Status: v0.3 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 
 ## 3. 并发调度、暂停与断点续传
 
-- 并发限流：默认全局活动任务上限 `4`、每来源（`scheme://host[:port]`）活动任务上限 `2`，单任务使用 `1` 条 HTTP 连接；`queued` 任务按 `seq ASC` 顺序调度。
-- 暂停语义：调用 `pause` 后停止继续读取网络，待在途写入 `flush` 与 `sync_data` 收口后，持久化 `part_path`、`bytes_written`、`total_bytes` 与强 `etag`（仅接受非 `W/` 的带引号强 ETag）。
+- 并发限流：默认全局活动任务上限 `4`、每来源（`scheme://host[:port]`）活动任务上限 `2`；`queued` 任务按 `seq ASC` 顺序调度。
+- **自动分片（PLAN-006）**：每个新任务先发一个 `Range: bytes=0-0`、`Accept-Encoding: identity` 的探测请求。只有探测返回 `206`、`Content-Range: bytes 0-0/<总长>`、强 ETag、最终 URL 等于请求 URL，且总长不小于 `--segment-threshold`（默认 16 MiB）并且目标卷可用空间不少于 2 倍总长时，才规划分片：按 `--max-segments`（默认 4）等分为连续、无重叠、覆盖全长的区间。其余情况（`200`、弱或缺失 ETag、错误 206、`416`、重定向、小文件、空间不足）直接走单连接。已在续传的单连接任务保持原路径。
+- **数据请求预算（PLAN-006）**：探测、分片请求及其重试都占用预算——单任务最多 `--max-segments` 条在途请求，全局最多 `--max-requests-global`（默认 16），每来源最多 `--max-requests-origin`（默认 8）。任务槽上限不变。
+- **分片请求契约（PLAN-006）**：每次请求发送精确有界的 `Range: bytes=<起>-<止>`、`If-Range: <强 ETag>` 与 `Accept-Encoding: identity`。响应须为 `206`，`Content-Range` 的起止与总长精确等于所请求区间，返回的 ETag（若有）为同一强 ETag，`Content-Length`（若有）等于区间长度，且实际接收字节不越过区间终点。
+- **回退单连接（PLAN-006）**：以下任一情形使当前分片代次整体作废——停止并回收在途分片、删除暂存目录与 `segments` 行、`transfer_gen` 加一并写入 `fallback` 回执，然后在同一 `task_id` 上以单连接从 0 开始新传输：探测之外收到的 `200`（来源忽略 Range，或 `If-Range` 因远端版本变化而失配）、`416`、`Content-Range` / ETag / `Content-Length` 不符、越过区间终点、被重定向。每次激活只回退一次，之后沿用单连接既有错误语义。回退原因在实现内部以 `range_ignored`、`range_not_satisfiable`、`invalid_partial_response`、`redirected` 区分，不进入任务的 `error_code`，回执只记录 `fallback` 动作。
+- **分片 checkpoint 与重试（PLAN-006）**：每个分片独立写盘，每跨越一个 256 KiB 边界、在暂停 / 中断 / 完成时先 `sync_data` 再把已持久字节数写入 `segments`。只有同步并落库的字节可用于恢复。网络中断（传输错误、空闲 60 秒超时、响应体提前结束、`408` 与 `5xx`）在同一任务 10 分钟总时限内按 200 ms 起三倍退避（上限 5 秒）有界重试，默认重试 3 次；重试只补该片，从其已持久偏移继续。重试耗尽时任务转 `failed`（`transport` 或 `timeout`），checkpoint 保留，用户 `retry` 重新排队后复用。非瞬时 HTTP 状态直接以 `http_status` 失败。磁盘写满以 `insufficient_space` 收口。
+- 暂停语义：调用 `pause` 后停止继续读取网络，待在途写入 `flush` 与 `sync_data` 收口后，持久化 `part_path`、`bytes_written`、`total_bytes` 与强 `etag`（仅接受非 `W/` 的带引号强 ETag）。分片任务（PLAN-006）的 `pause` 等待全部分片的在途写入与 checkpoint 收口，`bytes_written` 是同一代次各片已持久字节之和，`part_path` 为暂存目录；`resume` 与重启后的恢复先用带 `If-Range` 的探测重新证明远端身份（同一强 ETag 与总长），一致则已完成分片零重取、未完成分片从各自 `persisted` 继续，否则作废 checkpoint 并重新规划。所有分片完成后进入组装与校验，此时到达的 `pause` 不再打断，任务按实际发布结果收口。
+- 取消语义（PLAN-006）：`cancel` 清理任务自有暂存（单连接 `.part` 或分片暂存目录）与 `segments` 行；发布（硬链接）之后的晚到 `cancel` 不改变 `completed`。
 - 续传语义：`resume` 核对磁盘 `.part` 长度与 `bytes_written` 一致且存在强 ETag 时，发送 `Range: bytes=<offset>-`、`If-Range: <etag>` 与 `Accept-Encoding: identity`：
   - `206 Partial Content`：严格校验 `Content-Range` 起点等于 `offset`、区间合法且 `total` 一致（以及返回时的强 ETag 一致）后追加写入，否则转 `failed`（`invalid_partial_response`）并清理 `.part`。
   - `200 OK`：若为续传请求（说明服务端忽略 Range 或 `If-Range` 失配），截断并从 0 重写 `.part`，绝不直接追加。
   - `416 Range Not Satisfiable`：仅当本地 `.part` 长度精确等于已知总长度（或 `Content-Range: bytes */<total>`）时进入发布校验，否则转 `failed`（`range_not_satisfiable`）。
 - 原子不覆盖发布：使用同父目录 `.auto-get-*.part` 暂存，完成 EOF 长度校验与 `sync_all` 后通过硬链接原子发布并删除 `.part`；若目标已存在则拒绝覆盖并保留既有文件。提交发布后的迟到 `cancel` 保留 `completed` 状态。
+- **整文件校验（PLAN-006）**：提交可选给定预期校验。缺省时仍执行结构与长度验证：分片按区间顺序流式组装，逐片核对长度并确认组装总长等于 `Content-Range` 总长；单连接沿用 EOF 长度校验。给定预期值时对完整暂存文件计算并与预期比对，匹配后才发布；不匹配以具名 `checksum_mismatch` 失败，最终路径保持原状，暂存全部删除，`retry` 重新下载数据。分片路径在组装时计算摘要，单连接路径（含回退）在暂存完成后计算。支持 `crc32`（IEEE，`zlib.crc32` 变体，8 位十六进制）与 `sha256`（64 位十六进制），算法名大小写不敏感，值须为精确位数的十六进制字符，统一规范化为小写。
+- **发布证据（PLAN-006）**：链接之前，服务先把已验证暂存文件的路径、长度与文件身份（Windows：卷序列号 + 文件索引；Unix：设备号 + inode）作为发布意图写入 SQLite，再硬链接、删除暂存、落完成记录（落完成记录时清空意图）。`evidence = 1` 的任务只有在凭据成立时才补记完成：记录的发布意图能证明目标就是暂存文件，或目标文件内容与预期校验值一致。目标路径上的同长度外来文件既不会被覆盖，也不会被当作成品。
 
 ## 4. HTTP API、幂等与 Policy 鉴权
 
-- `GET /api/health`（同时兼容 `POST /api/health`）：返回 HTTP 200 与 `{"status":"ok","interface":"downloads.fpack/1"}`。
+- `GET /api/health`（同时兼容 `POST /api/health`）：返回 HTTP 200 与 `{"status":"ok","interface":"downloads.fpack/1","capabilities":{"checksum_algorithms":["crc32","sha256"]}}`。`capabilities` 是 PLAN-006 的增量字段，只声明服务公开支持的能力，供接入方在提交可选字段前确认；v1 的两个字段不变。
 - 任务端点（`POST` JSON 信封，必含 `interface_version == "downloads.fpack/1"` 与 `cred`）：
   - `/api/submit`：按 `(owner_principal, request_id)` 幂等；同键同参返回原任务（`created: false`），同键异参返回 `409 conflict`。忽略客户端自报的 `source_app_id` 或 `scope`，始终以 policy 解析的 `principal`、`source_app_id` 与 `dir_scopes` 为准。
+  - `/api/submit` 的可选 `checksum`（PLAN-006）：形状为 `{"algorithm":"crc32","value":"89abcdef"}`。未知算法、值长度不符或非十六进制字符均返回 `400 invalid_request` 且不创建任务。幂等指纹在无校验值时与此前版本逐字节相同（可重放）；带校验值时把规范化后的 `算法:值` 并入指纹，因此同一幂等键改用不同预期值（包括去掉校验值）返回 `409 conflict`，同一预期值的不同大小写写法视为同参。任务 JSON 增加 `checksum` 与 `transfer_gen`。
+  - 具名错误码增量（PLAN-006）：`checksum_mismatch`（校验不匹配，未发布）、`insufficient_space`（空间不足）、`destination_exists`（目标已存在，未覆盖）；其余沿用 v0.3。回执动作增量：`fallback`（分片代次作废）、`verify`（进入校验与发布）、`recover_published`（凭发布证据补记完成）、`recover_verified`（凭预期校验一致补记完成）、`recover_segments`（分片 checkpoint 恢复并重新排队）、`recover_destination_exists`（恢复时发现目标被占）、`recover_publish_failed`。
   - `/api/get`、`/api/pause`、`/api/resume`、`/api/cancel`、`/api/retry`、`/api/receipt`：默认仅允许任务所属 `owner_principal` 调用；仅当凭据在 policy 中显式声明 `global_operations` 且包含对应操作名时，方允许跨 `owner_principal` 读取或控制（且 `receipt` 始终返回任务原属主体的最新回执，不转移所有权）。
   - `/api/list`：支持可选 `scope`（`"owner"` 缺省 | `"global"`，后者要求 `global_operations` 含 `"list"`）、`state` / `states`（多状态数组）、`source_app_id` 与大小写不敏感关键词 `query`（匹配 `managed_target`、`source_ref`、`source_app_id`、`task_id`）。全部过滤在授权范围之后、稳定 `cursor` + `limit` 分页之前执行；不带扩展字段时保持 v1 既有行为。
   - `/api/sources`：要求凭据具备 `"sources"` 或 `"list"` 操作授权；在授权任务全集（不受当前页或状态筛选限制）按 `source_app_id` 聚合 `total_count`、`active_count`、`queued_count`、`paused_count`、`completed_count`、`failed_count`、`canceled_count`；`scope: "global"` 要求 `global_operations` 含 `"list"` 或 `"sources"`。
@@ -48,10 +61,15 @@ Status: v0.3 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 
 ## 5. 重启恢复
 
-服务启动时扫描 SQLite 中未终结任务（`queued`、`resolving`、`running`、`verifying`）：
-- 若 `managed_target` 已存在且长度完整、`.part` 已不存在，则补齐 `completed` 状态与回执；
+服务启动时扫描 SQLite 中未终结任务（`queued`、`resolving`、`running`、`verifying`），依次按下列规则裁决，前一条命中即止（PLAN-006）：
+- **发布意图未清**（发布被打断）：目标文件身份等于记录的身份 → 补记 `completed`（`recover_published`）并清掉残留暂存；目标不存在而暂存文件身份与长度吻合 → 重新硬链接后补记 `completed`；目标已被其他文件占用 → 以 `destination_exists` 失败且不触碰该文件（`recover_destination_exists`）；暂存与目标都不存在 → 清理后重新排队从头下载。
+- **存在 `segments` 行**：逐片把磁盘文件与 `persisted` 对齐——截掉未提交的尾部；文件缺失或短于 `persisted` 时仅该片从 0 重做，其余片保留——再以各片 `persisted` 之和更新 `bytes_written` 并置回 `queued`（`recover_segments`）。缺少强 ETag、总长或暂存目录时作废 checkpoint 重新排队。
+- **`evidence = 1` 的任务**：目标已存在时，仅当预期校验与目标内容一致才补记 `completed`（`recover_verified`），否则以 `destination_exists` 失败并保留该文件；目标不存在时按下列单连接规则处理。
+- **旧行（`evidence = 0`）沿用 v0.3 规则**：若 `managed_target` 已存在且长度完整、`.part` 已不存在，则补齐 `completed` 状态与回执；
 - 若 `.part` 存在且具备强 ETag，则以磁盘实际长度更新 `bytes_written` 并置回 `queued` 以便自动续传；
 - 否则清理残余 `.part` 并重置为可重新排队状态。
+
+运行中被终止的分片任务重启后重新排队，并在复用任何分片之前用带 `If-Range` 的探测重新证明远端身份。
 
 ## 6. 边界与关联规范
 
