@@ -31,6 +31,8 @@ AUTO_BIN = Path(os.environ.get("AUTO_BIN", "D:/autostack/auto-man/target/debug/a
 RELEASE = ROOT / "scripts/release.py"
 
 IFACE = "downloads.fpack/1"
+# PLAN-006: `capabilities` is additive; the v1 fields are unchanged.
+HEALTH = {"status": "ok", "interface": IFACE, "capabilities": {"checksum_algorithms": ["crc32", "sha256"]}}
 HOSTED = "DOWNLOADS_HOSTED"
 ENV_PORT = "DOWNLOADS_SERVICE_PORT"
 ENV_DATA = "DOWNLOADS_DATA_DIR"
@@ -234,7 +236,7 @@ class HostingCase(unittest.TestCase):
         port = pick_free_port()
         data_dir = self.root / "data"
         health = self.start_hosted(port, data_dir, self.policy)
-        self.assertEqual(health, {"status": "ok", "interface": IFACE})
+        self.assertEqual(health, HEALTH)
         self.assertTrue(port_open(port))
         # The data root used for the instance is where SQLite and the lock live.
         self.assertEqual(sorted(p.name for p in data_dir.iterdir() if p.name in ("tasks.db", "service.lock")),
@@ -348,7 +350,7 @@ class HostingCase(unittest.TestCase):
         proxy = self.start_vm_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{port}", DOWNLOADS_SERVICE_URL=None,
                                     DOWNLOADS_FP_CRED=CRED_CENTER, DOWNLOADS_TARGET_DIR=str(self.dc_dir))
         status, raw = http_json(proxy, "GET", "/api/dc/health")
-        self.assertEqual((status, unwrap(raw)), (200, {"status": "ok", "interface": IFACE}))
+        self.assertEqual((status, unwrap(raw)), (200, HEALTH))
 
         src = ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
         w = threading.Thread(target=src.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -425,7 +427,7 @@ class HostingCase(unittest.TestCase):
         self.start_hosted(port, self.root / "data", self.policy)
         proxy = self.start_vm_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{port}", DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=None)
         status, raw = http_json(proxy, "GET", "/api/dc/health")
-        self.assertEqual(unwrap(raw), {"status": "ok", "interface": IFACE}, "health needs no credential")
+        self.assertEqual(unwrap(raw), HEALTH, "health needs no credential")
         for path, body in (("/api/dc/snapshot", {"source_app_id": "all", "status_tab": "all", "query": "", "cursor": 0, "limit": 50}),
                            ("/api/dc/submit", {"request_id": "c02-n", "url": "http://127.0.0.1:1/n.bin", "filename": "n.bin"})):
             status, raw = http_json(proxy, "POST", path, body)
