@@ -38,4 +38,5 @@ python tests/test_dual_track.py
 - [PLAN-003 · AutoGet 下载中心与紧凑 FeaturePack](docs/plans/archived/003-download-center-featurepack.md)
 - [PLAN-004 · AutoGet 桌面托管与发布件](docs/plans/archived/004-desktop-hosting-provider.md)
 - [PLAN-006 · HTTP 单文件并行分片与整文件校验](docs/plans/archived/006-http-single-file-parallel-ranges.md)
+- [PLAN-007 · 浏览器下载交接协议与 AutoScape 首接](docs/plans/archived/007-browser-download-handoff.md)
 - [AutoOS 原计划迁移记录](../auto-os/docs/plans/archive/081-auto-get.md)

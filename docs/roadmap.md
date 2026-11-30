@@ -11,7 +11,7 @@
 | AutoOS 装配与 Explorer 首接 | [AutoOS PLAN-082](../../auto-os/docs/plans/archive/082-auto-get-explorer-desktop-integration.md) · AutoGet、AutoUI、Explorer | 桌面冷启共享服务，分别投递两 App 的受管凭据。Explorer 与下载中心管理同一任务 |
 | Reader 接入 | Reader、AutoUI。依赖多 daemon 支持 | Reader 同时使用 Notes 与 Downloads，复验原有 Notes 功能 |
 | HTTP 单文件并行分片 | AutoGet · [PLAN-006](plans/archived/006-http-single-file-parallel-ranges.md) | 一个任务自动分片并行，各片独立续传，范围失配回退单连接，最终长度与可用的预期校验值通过后发布 |
-| AutoScape 普通网页下载交接 | AutoGet · [PLAN-007](plans/007-browser-download-handoff.md) · AutoScape、AutoOS、AutoUI 分工 | 同一次浏览器下载只有一个候选。确认后由 AutoGet 独占接管，交接尚未成立时浏览器原下载继续 |
+| AutoScape 普通网页下载交接 | AutoGet · [PLAN-007](plans/archived/007-browser-download-handoff.md) · AutoScape、AutoOS、AutoUI 分工 | 同一次浏览器下载只有一个候选。确认后由 AutoGet 独占接管，交接尚未成立时浏览器原下载继续 |
 | 智能发现与其他浏览器接入 | AutoGet、浏览器扩展。依赖首条正式交接链 | 统一候选识别、确认、去重与回退 |
 | BitTorrent | AutoGet。队列稳定后单独立项，先验证 aria2 worker | magnet 与 `.torrent`、选文件、piece 校验、多文件安全发布与做种设置 |
 | HLS/DASH 点播 | AutoGet。队列稳定后单独立项，先验证 FFmpeg | 轨道和清晰度选择、分片完整性以及音视频合并，产物可播放 |
