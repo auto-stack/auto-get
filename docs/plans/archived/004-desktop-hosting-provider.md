@@ -46,7 +46,7 @@ Rust/Tokio/SQLite 服务复用 `src/bin/downloads_service.rs`；Auto `.at` 后�
 | [下载中心与 FeaturePack 规范](../../specs/download-center-and-featurepack.md) | 已复现当前 Rust API 后端同步 HTTP 进入 Tokio 会 panic，且缺 `process` 导出。现有双轨依靠独立 VM 后端进程 |
 | [AutoUI 宿主契约](../../../../auto-ui/docs/specs/runtime/featurepack-daemon-hosting.md) | 宿主通过 spawn env 传端口和配置，按 daemon 健康版本识别服务，凭据随目标后端子进程投递 |
 
-本轮授权为规划。AutoGet `main` 已含 003 交付但本地领先 `origin/main`；组合 pin 须使用完成审查、能从正确产品远端取得的提交。
+本轮授权为规划，交付后由 `/goal` 继续执行。组合 pin 使用完成审查、能从正确产品远端取得的提交：交付提交 `a37d90e` 已随 `main` 推送至 `origin/main`（`1421e7d..3a36d07`）。
 
 - 2026-11-30 · `/goal finish plan 004` 授权按 `/auto-plan-goal` 端到端交付 PLAN-004（work、review、bounded repair、merge，限于 `auto-get` 仓）。工作树 `D:/autostack/.wt/get-004/auto-get` @ `codex/get-004-dev`，基线 `5c15cee`；同组只读依赖 auto-lang `8a61741ae`、auto-ui `882df947`、auto-web `5d97406`、auto-down `456c86a`。工具链为主检出开发构建：`auto.exe` sha256 `eddb2cce…`（2026-11-19）；桌面代理重验使用 AutoUI PLAN-133 工作树 `D:/autostack/.wt/ui-133/auto-ui` @ `ee53ee6e`（reviewed）的 `auto-ui-tool.exe`（sha256 `230dd1f9…`，`--features ace-vue`）。
 
@@ -149,6 +149,8 @@ Rust/Tokio/SQLite 服务复用 `src/bin/downloads_service.rs`；Auto `.at` 后�
 ## 10. 待澄清事项
 
 - **已完成的合并门**：① AutoUI PLAN-133 已合入 master `9e6ef8e1` 并归档，合并时把 §4/T-03 的 `ee53ee6e` 引用更新为主干 SHA，OS 082 pin 取主干；② 从合并提交、干净树重出发布件并记录回执 SHA-256 与 auto-ui/auto-web/auto-down/auto 工具提交；③ 写入 SD-01/SD-02，含 F-04（网关无认证、子串匹配的仿冒边界）与 F-07（托管配置残留宽松）的如实表述，daemon 认证转 OS 082/后续计划；④ 合并提交上重跑回归，`test_dual_track` 要求完整 4/4，F-08 竞态单独跟踪；⑤ F-01–F-03、F-05–F-06、F-09 记为合并后跟进项，F-05 以带外回执哈希缓解；⑥ AC-05 归档并发布交付 SHA。
-- 交付可用性：提交 `a37d90e`（代码 + 规范）在本地 main，当前 `main` 领先 `origin/main` 22 个提交，尚未推送；OS 082 pin 前须先推送该提交（或由用户指定取得方式）。发布件字节随 plan-artifacts 删除，可由交付提交重建：`python scripts/release.py build --profile release --skip-app-gen`（需已 `auto build` 生成 API client；工具提交见 §9）。
+- 交付可用性（已推送）：2026-11-30 执行 `git push origin main`，`1421e7d..3a36d07  main -> main`；`origin/main` tip = `3a36d076d94c7d6f928bd8a0f5ee95daa3ee99b4`。远端可取性核验：`git branch -r --contains a37d90e` = `origin/main`；全新 bare clone `git@github.com:auto-stack/auto-get.git` 中 `cat-file -e a37d90e^{commit}` 通过，`a37d90e:docs/specs/downloads-service.md` blob SHA256 `0387ef90…`、`downloads-center-and-featurepack.md` blob SHA256 `1c04572a…`，与 §9 记录一致。OS 082 可直接 pin `a37d90e`。
+- 发布件字节随 plan-artifacts 删除，可由交付提交重建：`python scripts/release.py build --profile release --skip-app-gen`（需已 `auto build` 生成 API client；工具提交见 §9）。
+- `stage: merge | key: PLAN-004:r2 | pushed: origin/main 1421e7d..3a36d07（含交付 a37d90e 与归档/清理回执）；fresh-clone 核验 commit 与两份规范 blob 哈希可取（0387ef90… / 1c04572a…）`
 - 生产路径打开目录只验到入口可达（未知任务 404 透传）；真实 `explorer.exe` 定位由 OS 082 联合验收复验。
 - 既有事实：`verify-host/pac.at` 仍为 `api: "rust"` 且端口 17832/17833 与照片应用重叠，属测试宿主，本计划未改。三个端口及路径与 OS 082 一起冻结。
