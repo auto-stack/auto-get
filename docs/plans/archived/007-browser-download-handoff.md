@@ -241,6 +241,10 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 
 记录更正：提交 `404c45e` 改写 02:55 阻塞条目时，替换范围越过了 §10 的标题与最初三条待澄清项；本次从 `6929a10` 取回原文并重建 §10。
 
+- `stage: merge | plan_id: PLAN-007 | plan_revision: r1 | outcome: pass | delivery_commit: 5baa9af | landing_checks: 归档提交上 `cargo build --locked --offline` 通过；`HandoffTests` 7/7 与既有健康用例 1/1 通过；主检出无本计划残留（仅别的会话为 PLAN-008 起草留下的 `docs/plans/.next-id`、`docs/roadmap.md`、`docs/plans/008-bittorrent-downloads.md`，未触碰）；无本计划工作树；`D:/autostack/plan-artifacts/plan-007` 已删除；AutoOS 主检出的 `apps/auto-get`、`apps/auto-scape` 已检出到记录的 pin | next: done`
+
+- `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 9 | from: archived | to: archived | status: archived | outcome: pass | worktree: D:/autostack/auto-get | commit: 5baa9af | next: done`
+
 ## 10. 待澄清事项
 
 交付后仍开放的事项（2026-12-01）：
