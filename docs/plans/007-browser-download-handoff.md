@@ -151,7 +151,8 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
     - AutoGet 发布件：在干净的 `main`（`43eb78f`）上 `scripts/release.py build` → `auto-get-0.1.0+43eb78f`（24 件，1m07s），`install-autoget-release.ps1` 校验身份并装入组合树 `apps/auto-get/dist`。
     - 组合树 `D:/autostack/.wt/os-007/auto-os`（分支 `plan-007-compose`，基线 `77e3fd3`）：gitlink `apps/auto-get` → `43eb78f`、`apps/auto-scape` → `b1bac88`；AutoScape 原生 exe 由 `apps/auto-scape/scripts/build-auto-os.ps1 -MirrorRoot D:/autostack` 在子模块内构建（7m09s）。
     - 真实点击联合（`t03/joint_real.py`，`wvclick` 真实鼠标，真实服务，组合树 exe）：接受——`seen → accepting → prepared → browser_cancelled → confirmed`，服务恰一个任务（`autoscape`、`handoff:<id>`、`completed`），文件逐字节一致，进程 8.63s；拒绝——`seen → released → finished`，服务零任务，浏览器完成，文件一致，进程 9.03s。
-    - 桌面宿主构建受阻（均为上游既有状态，非本计划改动）：Vue 入口依赖的 `auto`（auto-man）`--locked` 构建失败——auto-man 主检出 `Cargo.lock` 已被别的会话改动且与 auto-ui 主干不一致；AutoOS 桌面宿主 `os-desktop`/`auto-ui-tool` 在 auto-ui 主干及两组固定基线（AutoScape pin `b5874336`、OS-082 pin `9e6ef8e1`）上默认特性均编不过（`ase_gallery.rs` 无条件引用仅 `ace-bridge` 可见的模块）；`os-desktop` 的 `Cargo.lock` 与这些兄弟依赖不一致。正在尝试带 `ace-bridge` 构建。
+    - 桌面宿主构建受阻（均为上游既有状态，非本计划改动）：Vue 入口依赖的 `auto`（auto-man）`--locked` 构建失败——auto-man 主检出 `Cargo.lock` 已被别的会话改动且与 auto-ui 主干不一致；AutoOS 桌面宿主 `os-desktop`/`auto-ui-tool` 在 auto-ui 主干及两组固定基线（AutoScape pin `b5874336`、OS-082 pin `9e6ef8e1`）上默认特性均编不过（`ase_gallery.rs` 无条件引用仅 `ace-bridge` 可见的模块）；`os-desktop` 的 `Cargo.lock` 与这些兄弟依赖不一致；带 `ace-bridge` 构建则因 AutoOS 工作区拿不到 AutoUI 的 iced 补丁而失败；在私有 auto-man 检出里让 cargo 更新锁后构建 `auto`，又因 auto-man `30891a5` 对现有 ace 板块 `Rc` 不满足 `Send` 而失败。结论：当前各仓主干的桌面 CLI 与桌面宿主都无法构建，这是 auto-man / auto-ui / auto-os 的既有状态，其中 auto-man 不在本目标授权范围内。
+    - 真实点击补充两项（服务不可达、错版监听者）在 02:50 复跑时未取得结果：工作站此时已自动回到锁屏，点击未落到窗口（进程以等待超时退出 9，无交接记录）。
   - 部分证据（未完成）：见 T-03 的无桌面输入联合验证（覆盖 V-04 的任务 ID、来源与文件字节，V-01 的拒绝后浏览器完成、AutoGet 零任务）。未完成部分：经 AutoOS 桌面正式启动 AutoScape 并取得宿主投递的配置（依赖 AutoUI PLAN-135 合入后的桌面构建）、真实鼠标点击（工作站自 2026-12-01 01:05 起锁屏）、V-05 的错误服务与旧能力。
 - [ ] T-05 验证中断与重启并提交证据
   - owner_stage: work。依赖 T-02–04。复跑 V-02、V-03 和既有服务/FeaturePack 兼容，记录实际配置、进程与执行时间，交 AC-01–04。
@@ -223,6 +224,15 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 - `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 5 | from: executing | to: executing | status: executing | outcome: waiting | worktree: D:/autostack/auto-get | commit: 94e4d22 | next: user（解锁工作站）`
 
 - `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 6 | from: executing | to: executing | status: executing | outcome: blocked | worktree: D:/autostack/auto-get | commit: e791cd0 | next: user（解锁工作站）`
+
+- `stage: work | plan_id: PLAN-007 | plan_revision: r1 | outcome: blocked | worktree_path: D:/autostack/auto-get；组合树 D:/autostack/.wt/os-007/auto-os（分支 plan-007-compose） | branch: main | base_commit: d3cc9fa | code_commit: b2c64c1（AutoGet 服务）；AutoGet 发布件 auto-get-0.1.0+43eb78f | task_ids: T-04（部分） | evidence: §8 T-04；D:/autostack/plan-artifacts/plan-007/t04/（release/、real-accept/、real-decline/、各构建日志） | blockers: 桌面入口无法从各仓主干构建（上游）；工作站间歇锁屏 | next_responsible_role: user`
+
+- `stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 7 | from: executing | to: executing | status: executing | outcome: blocked | worktree: D:/autostack/auto-get | commit: b41c248 | next: user`
+
+- **阻塞（2026-12-01 02:55）**：T-04 的“正式 Windows 启动方式”尚未完成，两个独立原因。
+  1. 上游：桌面 CLI（auto-man `auto run --desktop`）与桌面宿主（auto-os `os-desktop`）从当前各仓主干都构建不出来——auto-man 锁文件与 auto-ui 主干不一致且其代码对现有 ace 板块编不过；auto-ui 默认特性下 `ase_gallery` 引用仅 `ace-bridge` 可见的模块；auto-os 工作区不含 iced 补丁。解除条件：auto-man / auto-ui / auto-os 的 owner 让标准桌面入口可从主干构建（或提供可用的桌面预构建件），之后按 `scripts/desktop.ps1` 以组合树为 OS 根启动。
+  2. 环境：工作站自动锁屏，真实鼠标输入间歇不可用。解除条件：验收期间保持解锁（调长自动锁屏时间）。
+  已取得的替代证据：正式构建的 AutoScape exe + 真实鼠标点击 + 真实服务的接受与拒绝两条路径（见 T-04）。仍缺：经桌面启动器启动 AutoScape 并取得宿主投递配置的实证、下载中心按 AutoScape 来源显示同一任务、真实点击下的服务不可达与错版监听者。
 
 ## 10. 待澄清事项
 
