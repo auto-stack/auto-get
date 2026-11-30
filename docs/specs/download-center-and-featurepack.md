@@ -1,6 +1,6 @@
 # AutoGet 独立下载中心与紧凑 FeaturePack 规范
 
-Status: v0.3 active; delivered by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`, AutoUI `882df947`, AutoWeb `5d97406`, AutoMan `30891a5`), updated by [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (desktop hosting and release artifacts; requires AutoUI PLAN-133 managed VM backend process, auto-ui `9e6ef8e1`) and [PLAN-006](../plans/archived/006-http-single-file-parallel-ranges.md) (optional whole-file checksum input, checksum state and failure display).
+Status: v0.4 active; delivered by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`, AutoUI `882df947`, AutoWeb `5d97406`, AutoMan `30891a5`), updated by [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (desktop hosting and release artifacts; requires AutoUI PLAN-133 managed VM backend process, auto-ui `9e6ef8e1`) and [PLAN-006](../plans/archived/006-http-single-file-parallel-ranges.md) (optional whole-file checksum input, checksum state and failure display), extended by [PLAN-007](../plans/007-browser-download-handoff.md) (browser handoff intents stay invisible until confirmed).
 
 ## 1. 独立下载中心（AutoGet）
 
@@ -12,6 +12,7 @@ Status: v0.3 active; delivered by [PLAN-003](../plans/archived/003-download-cent
   - **可选校验（PLAN-006）**：`+ 新建下载` 面板第二行是 `校验` 切换（`不校验` / `CRC32` / `SHA-256`，同一时刻只有一个生效，缺省 `不校验`；再点一次已选算法即回到 `不校验`）和仅在选择算法后出现的 `校验值（十六进制）` 输入框。校验值由用户明确输入，界面不推测、不预填；提交成功后与链接、文件名一并清空。缺省 `不校验` 的提交走原有三参代理入口。
   - **任务详情（PLAN-006 增量）**：任务带预期校验时，详情面板在 `剩余时间` 之下增加一行 `校验`，显示 `CRC32 <值>` 或 `SHA-256 <值>`（服务规范化后的小写值）。失败任务的错误行显示固定中文提示并保留稳定错误码：`校验不匹配，文件未发布（checksum_mismatch）`、`目标文件已存在，未覆盖（destination_exists）`、`磁盘空间不足（insufficient_space）`；其他错误码原样显示。`FpTaskView` 及紧凑 FeaturePack 导出不变。
   - **周期刷新（PLAN-006 修正）**：队列与详情由 `interval`（1000 ms）驱动的 `Tick` 周期刷新，任务从下载中到已完成 / 失败的状态变化在界面同步可见。此前 `app.at` 里一个未被引用的 `running` 模型变量使 Vue 产物只在它变化时才启动定时器，界面因此停留在首次快照；该变量已移除。
+  - **浏览器交接任务（PLAN-007）**：AutoScape 等浏览器宿主准备的交接意图（`/api/handoff/*`，见 [downloads-service 规范](downloads-service.md) §4）不是任务，在用户确认前不进入下载中心、来源列表、全局窗口或 FeaturePack。确认后服务创建唯一任务，其 `source_app_id` 取自 policy（AutoScape 为 `autoscape`），`request_id` 为 `handoff:<handoff_id>`；它从创建起就是普通任务：下载中心按现有来源筛选与详情展示同一 `task_id`，全局窗口与紧凑 FeaturePack 的既有视图不变，无需新增界面或组件。浏览器仍在传输的候选不属于下载中心，也不在此显示。
   - 中央队列复用 `FpDownloadList`（`compact: false`），右侧「任务详情」展示进度、已写/总量、来源应用、下载站点、保存位置、基于连续有效快照计算的剩余时间（暂停/断连/未知总量时显示 `未知`）、具名错误与可用操作（暂停、继续、取消、重试、打开目录）。
   - 迟到或旧版本快照受 `view_epoch` 与 `task.version` 守卫，绝不覆盖更新视图或回退状态；服务不可用时展示具名重连提示（「重新连接」）。
 
@@ -37,4 +38,4 @@ Status: v0.3 active; delivered by [PLAN-003](../plans/archived/003-download-cent
 ## 4. 验证覆盖
 
 - [tests/test_dual_track.py](../../tests/test_dual_track.py)（7/7；实测整套 17.5–21.0s，单例 0.7–4.4s）：覆盖 Vue/Chromium 与 Iced/VM（`auto.exe run -r vm` + MCP `autoui_snapshot`）全局队列、来源切换与状态保留、验证宿主与下载中心共享同一 `task_id` 的暂停/重开/Range 206 续传/SHA-256 校验、越权路径拒绝与断线重连恢复。PLAN-006 增补 V-06：Vue 前门提交带 SHA-256 / CRC32 的分片下载并核对详情校验行、失败提示与无最终文件，缺省提交仍走三参入口，畸形输入在代理被拒；VM 前门经 MCP `autoui_find` / `autoui_type` / `autoui_action` 完成同样的提交并读取快照中的校验行与失败提示；只声明 v0.3 健康信息的服务对带校验值的提交返回 `checksum_unsupported` 且收不到提交请求，而普通下载照常转发。PLAN-004 记录的 C-01 等待竞态（切换应用后立即断言筛选结果）已改为等待筛选快照到达，连续三轮整套通过。
-- [tests/test_service.py](../../tests/test_service.py)（17/17：8 既有 + 9 PLAN-006）：既有 8 例覆盖 `global_operations` 跨主体拒绝与受控全局操作、`/api/sources` 聚合、组合筛选与稳定分页、暂停续传、ETag 变化 / 错误 206 / 416、重启恢复与晚到取消。PLAN-006 的 9 例（`SegmentedTests`，以 `--segment-threshold 65536` 让 2 MiB 资源分成 4 片）覆盖：真实并行分片且字节一致、全局与每来源请求预算、分片级暂停续传、网络中断只补坏片、终止服务后凭 checkpoint 恢复并截掉未提交尾部、六类远端失配回退单连接、回退时切断已在传输的分片、可选 CRC32 / SHA-256 与幂等指纹、发布意图三个崩溃窗口与同长度外来文件零覆盖、迟到取消保持已完成。
+- [tests/test_service.py](../../tests/test_service.py)（22/22：8 既有 + 9 PLAN-006 + 5 PLAN-007 `HandoffTests`）：既有 8 例覆盖 `global_operations` 跨主体拒绝与受控全局操作、`/api/sources` 聚合、组合筛选与稳定分页、暂停续传、ETag 变化 / 错误 206 / 416、重启恢复与晚到取消。PLAN-006 的 9 例（`SegmentedTests`，以 `--segment-threshold 65536` 让 2 MiB 资源分成 4 片）覆盖：真实并行分片且字节一致、全局与每来源请求预算、分片级暂停续传、网络中断只补坏片、终止服务后凭 checkpoint 恢复并截掉未提交尾部、六类远端失配回退单连接、回退时切断已在传输的分片、可选 CRC32 / SHA-256 与幂等指纹、发布意图三个崩溃窗口与同长度外来文件零覆盖、迟到取消保持已完成。PLAN-007 的 5 例覆盖：健康能力的 `handoff` 字段为增量；准备后列表、来源与源站请求数均为空，六个并发确认只建一个任务且文件字节一致，同 URL 的第二个意图是独立任务；同键异参、越权路径、畸形 ID/URL、无操作授权、跨主体与未知 ID、放弃后的确认各返回具名错误；过期意图拒绝迟到确认且不重开；丢失准备或确认响应并重启服务后，`get` 与重放收敛到同一任务。

@@ -1,13 +1,13 @@
 # AutoGet 后台下载服务规范（downloads-service）
 
-Status: v0.4 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`), [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (hosted entry) and [PLAN-006](../plans/archived/006-http-single-file-parallel-ranges.md) (conditional parallel ranges, per-segment resume, optional whole-file checksums, evidence-backed publish).
+Status: v0.5 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`), [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (hosted entry) and [PLAN-006](../plans/archived/006-http-single-file-parallel-ranges.md) (conditional parallel ranges, per-segment resume, optional whole-file checksums, evidence-backed publish), extended by [PLAN-007](../plans/007-browser-download-handoff.md) (browser handoff intents: prepare, confirm, get, abandon).
 
 ## 1. 定位与运行模式
 
 `downloads-service` 是 AutoGet 的单用户 loopback、单实例、SQLite 持久化后台下载服务，接口版本为 `downloads.fpack/1`。
 
 - **独立启动参数（v0.2 参数语义逐字不变）**：`--data-dir <DIR> --policy <PATH> [--bind 127.0.0.1:0] [--max-global 4] [--max-per-origin 2] [--port-file <PATH>]`。
-- **分片传输参数（PLAN-006，全部可省略，默认即生产值）**：`[--segment-threshold 16777216] [--max-segments 4] [--max-requests-global 16] [--max-requests-origin 8]`，单位为字节、个数。`--segment-threshold` 是启用分片的最小资源长度，`--max-segments` 是单任务分片上限（夹取到 1–16），两个 `--max-requests-*` 是全局与每来源在途数据请求上限（最小 1）。托管模式不接受任何命令行参数，固定使用以上默认值。
+- **分片传输参数（PLAN-006，全部可省略，默认即生产值）**：`[--segment-threshold 16777216] [--max-segments 4] [--max-requests-global 16] [--max-requests-origin 8]`，单位为字节、个数。`--segment-threshold` 是启用分片的最小资源长度，`--max-segments` 是单任务分片上限（夹取到 1–16），两个 `--max-requests-*` 是全局与每来源在途数据请求上限（最小 1）。**交接窗口参数（PLAN-007，仅测试覆盖用）**：`[--handoff-ttl-ms 600000]` 是已准备交接意图可被确认的毫秒数（负值按 0）。托管模式不接受任何命令行参数，固定使用以上默认值。
 - **托管启动（AutoUI daemon 宿主）**：仅当进程环境 `DOWNLOADS_HOSTED` 非空时进入，且其值必须恰为 `1`；空值仍按独立入口处理。
   - 必填项全部来自进程环境（`apps.manifest` 的 `daemon.env` 字面量 + `env_port` 键）：`DOWNLOADS_SERVICE_PORT`（清单 `env_port`，1–65535）、`DOWNLOADS_DATA_DIR`（SQLite 与 `service.lock` 所在数据根，须与清单 `data_root` 一致）、`DOWNLOADS_POLICY`（须为启动时可读、可解析的 policy 文件）。
   - 路径值由服务展开 `%VAR%`、`$VAR`、`${VAR}`；展开后仍含变量或不是绝对路径即拒绝。
@@ -22,6 +22,7 @@ Status: v0.4 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 
 每条任务记录包含：`seq`（单调自增）、`task_id`、`owner_principal`、`source_app_id`、`request_id`、`source_type`、`source_ref`、`origin_key`、`managed_target`、`state`、`bytes_written`、`total_bytes`、`etag`、`part_path`、`version`、`error_code`、`error_message`、`created_at`、`updated_at`。
 - **PLAN-006 增量**：`checksum_algo` / `checksum_value`（提交时给定的预期整文件校验，规范化为小写十六进制；JSON 中为 `checksum: {"algorithm","value"}`，缺省为 `null`）、`transfer_gen`（传输代次，每次回退单连接加一，JSON 同名暴露）、`evidence`（该任务的发布是否要求发布证据；PLAN-006 起创建的任务均为 1，旧行为 0）、发布意图三列 `publish_part` / `publish_total` / `publish_identity`（仅在一次发布的“意图已记录、完成记录未写”窗口内非空，不对外暴露）。分片任务的 `part_path` 是暂存目录（`<目标目录>/.auto-get-<task_id>/`，内含 `seg-<序号>` 与组装文件 `assemble.part`），单连接任务仍是单个 `.part` 文件。
+- **`handoffs` 表（PLAN-007）**：`(owner_principal, handoff_id)` 为主键，保存浏览器宿主准备的一次交接意图：`fingerprint`（URL 与受管目标的摘要，同键异参据此判定）、`input`（确认时创建任务所需的全部字段，JSON）、`state`（`prepared` → `confirmed` 或 `abandoned`）、`abandon_reason`（`caller` 或 `expired`）、`task_id`（确认后唯一任务的 ID）、`known_size`（浏览器报告的候选大小，可空，仅展示）。意图不是任务：不进入调度、`/api/list` 与 `/api/sources`，直到确认在同一事务内创建任务并把它置为 `confirmed`。
 - **`segments` 表（PLAN-006）**：`(task_id, idx)` 为主键，`gen`、`start_byte`、`end_byte`（含端点）为规划区间，`persisted` 是已同步到磁盘并落库的字节数，也是恢复时唯一可信的长度。
 
 - 状态集合：`queued`、`resolving`、`running`、`verifying`、`completed`、`paused`、`failed`、`canceled`。
@@ -49,7 +50,7 @@ Status: v0.4 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 
 ## 4. HTTP API、幂等与 Policy 鉴权
 
-- `GET /api/health`（同时兼容 `POST /api/health`）：返回 HTTP 200 与 `{"status":"ok","interface":"downloads.fpack/1","capabilities":{"checksum_algorithms":["crc32","sha256"]}}`。`capabilities` 是 PLAN-006 的增量字段，只声明服务公开支持的能力，供接入方在提交可选字段前确认；v1 的两个字段不变。
+- `GET /api/health`（同时兼容 `POST /api/health`）：返回 HTTP 200 与 `{"status":"ok","interface":"downloads.fpack/1","capabilities":{"checksum_algorithms":["crc32","sha256"],"handoff":{"protocol":"autoscape.handoff/1","prepare_ttl_ms":600000}}}`。`capabilities` 是 PLAN-006 的增量字段，只声明服务公开支持的能力，供接入方在提交可选字段前确认；`handoff`（PLAN-007）同理，未声明它的服务不支持浏览器交接。v1 的两个字段不变。
 - 任务端点（`POST` JSON 信封，必含 `interface_version == "downloads.fpack/1"` 与 `cred`）：
   - `/api/submit`：按 `(owner_principal, request_id)` 幂等；同键同参返回原任务（`created: false`），同键异参返回 `409 conflict`。忽略客户端自报的 `source_app_id` 或 `scope`，始终以 policy 解析的 `principal`、`source_app_id` 与 `dir_scopes` 为准。
   - `/api/submit` 的可选 `checksum`（PLAN-006）：形状为 `{"algorithm":"crc32","value":"89abcdef"}`。它必须是一个含这两个字符串成员的对象，多余成员被忽略；数组、非字符串成员、带首尾空白的算法名、未知算法、值长度不符或非十六进制字符均返回 `400 invalid_request` 且不创建任务（`"checksum": null` 等同于未提供）。幂等指纹在无校验值时与此前版本逐字节相同（可重放）；带校验值时把规范化后的 `算法:值` 并入指纹，因此同一幂等键改用不同预期值（包括去掉校验值）返回 `409 conflict`，同一预期值的不同大小写写法视为同参。任务 JSON 增加 `checksum` 与 `transfer_gen`。
@@ -57,6 +58,11 @@ Status: v0.4 active; baseline delivered by [PLAN-002](../plans/archived/002-http
   - `/api/get`、`/api/pause`、`/api/resume`、`/api/cancel`、`/api/retry`、`/api/receipt`：默认仅允许任务所属 `owner_principal` 调用；仅当凭据在 policy 中显式声明 `global_operations` 且包含对应操作名时，方允许跨 `owner_principal` 读取或控制（且 `receipt` 始终返回任务原属主体的最新回执，不转移所有权）。
   - `/api/list`：支持可选 `scope`（`"owner"` 缺省 | `"global"`，后者要求 `global_operations` 含 `"list"`）、`state` / `states`（多状态数组）、`source_app_id` 与大小写不敏感关键词 `query`（匹配 `managed_target`、`source_ref`、`source_app_id`、`task_id`）。全部过滤在授权范围之后、稳定 `cursor` + `limit` 分页之前执行；不带扩展字段时保持 v1 既有行为。
   - `/api/sources`：要求凭据具备 `"sources"` 或 `"list"` 操作授权；在授权任务全集（不受当前页或状态筛选限制）按 `source_app_id` 聚合 `total_count`、`active_count`、`queued_count`、`paused_count`、`completed_count`、`failed_count`、`canceled_count`；`scope: "global"` 要求 `global_operations` 含 `"list"` 或 `"sources"`。
+- 浏览器交接端点（PLAN-007，协议 `autoscape.handoff/1`；同一 `POST` JSON 信封与接口版本门）。意图按 `(owner_principal, handoff_id)` 归属，只认 policy 解析出的 `principal`、`source_app_id` 与 `dir_scopes`，客户端自报的一律忽略；`global_operations` 对这四个端点无效，任何凭据都读不到或动不了别的主体的意图。已确认的任务仍按普通任务规则出现在列表与任务操作中。
+  - `/api/handoff/prepare`（操作 `handoff_prepare`；`handoff_id`、`url`、`target` 必填，`known_size` 可选）：校验 HTTP(S) URL、目标父目录在 `dir_scopes` 内、`handoff_id` 为 1–128 个无首尾空白的可见 ASCII 字符，然后持久化意图。响应 `{"ok":true,"created":bool,"handoff":{...}}`，`handoff` 含 `protocol`、`handoff_id`、`state`、`abandon_reason`、`task_id`、`known_size`、`expires_at_ms`（仅 `prepared` 时有），确认后另带 `task`。**准备不创建任务、不调度、不传输任何字节。** 同键同参返回原记录（`created: false`，无论其状态）；同键异参返回 `409 handoff_conflict`。不带校验值，指纹与无校验值的 `/api/submit` 相同算法。
+  - `/api/handoff/confirm`（操作 `handoff_confirm`；`handoff_id`）：在同一事务内创建唯一任务并把意图置为 `confirmed`，随后才进入调度。任务的 `request_id` 固定为 `handoff:<handoff_id>`，`source_app_id` 来自 policy，回执从该任务读取。重放返回同一任务（`created: false`）；并发确认只有一个 `created: true`。意图已关闭时具名拒绝且绝不创建任务：过期 `409 handoff_expired`、调用方放弃 `409 handoff_abandoned`。
+  - `/api/handoff/get`（操作 `handoff_get`）与 `/api/handoff/abandon`（操作 `handoff_abandon`）：查询当前状态；放弃一个尚未确认的意图（幂等，`abandon_reason: "caller"`）。对已确认的意图放弃返回 `409 handoff_confirmed`，任务须走 `/api/cancel`。未知或不属于调用主体的 `handoff_id` 在四个端点上一律为 `404 handoff_not_found`。
+  - 生效时点（PLAN-007 T-01 实测的宿主义务）：服务不知道浏览器是否仍在传输。宿主必须在调用 `confirm` 之前拿到浏览器原传输已停止的凭据；`prepare` 可以提前调用，重复的用户点击各自使用新的 `handoff_id`。
 - 接口版本门：非 `downloads.fpack/1` 返回 `400 unsupported_version`，无状态写入；非法 `scope` 或未知状态名返回 `400 invalid_request`。
 - Policy 鉴权：每次请求实时读取 policy 文件，根据 `cred` 解析 `owner_principal`、`source_app_id`、`operations`、`global_operations`（缺省空）与 `dir_scopes`。拒绝未授权凭据、未授权操作、未授权 `global` 访问，以及父目录不在 `dir_scopes` 内的目标路径（`403 permission_denied`）；`global_operations` 绝不扩大 `submit` 的 `dir_scopes`。
 
@@ -71,6 +77,8 @@ Status: v0.4 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 - 否则清理残余 `.part` 并重置为可重新排队状态。
 
 运行中被终止的分片任务重启后重新排队，并在复用任何分片之前用带 `If-Range` 的探测重新证明远端身份。
+
+交接意图随 SQLite 持久（PLAN-007）：服务重启后 `prepared` 意图在窗口内仍可确认，`confirmed` 意图仍指向原任务，因此丢失的准备或确认响应由 `get` 查询或同参重放收敛到同一个任务。窗口不因重启重置：过期在该意图的下一次 `prepare` 重放、`confirm`、`get` 或 `abandon` 时判定（惰性），判定后状态为 `abandoned` / `expired`。
 
 ## 6. 边界与关联规范
 
