@@ -4,7 +4,7 @@ status: executing
 feature_name: AutoGet 浏览器下载交接协议与 AutoScape 首接
 author: [Codex]
 created_at: 2026-11-30
-updated_at: 2026-11-30
+updated_at: 2026-12-01
 plan_revision: 1
 current_step: 2
 total_steps: 7
@@ -139,6 +139,7 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
   - owner_stage: work。依赖 T-02、T-03。用正式 Windows 启动方式完成 V-01、V-04、V-05，核对任务 ID、来源、文件和浏览器状态。
 - [ ] T-05 验证中断与重启并提交证据
   - owner_stage: work。依赖 T-02–04。复跑 V-02、V-03 和既有服务/FeaturePack 兼容，记录实际配置、进程与执行时间，交 AC-01–04。
+  - 部分证据（未完成）：服务侧 V-02、V-03 与兼容回归已在 T-02 提交 `b2c64c1` 上执行（见 §9 计时表）。真实 AutoScape 的中断与重启路径待 T-03、T-04。
 - [ ] T-06 复审交接及规范增量
   - owner_stage: review。依赖 T-05。复查丢失确认、重复请求、非受管服务和真实桌面结果，交 AC-05。
 - [ ] T-07 准备组合交付并归档
@@ -148,8 +149,40 @@ AutoScape 原生操作和 AutoOS/AutoUI 受管边界的规范变更由对应 own
 
 - 2026-11-30 · stage new · PLAN-007 r1 · outcome pass · 已核对 GET-006、现有组合 pin、AutoScape 事件边界和 OS 身份债务。next work T-01。各联合前置的交付状态见 §10。
 
+- `stage: work | plan_id: PLAN-007 | plan_revision: r1 | outcome: blocked | worktree_path: D:/autostack/auto-get | branch: main | base_commit: d3cc9fa | code_commit: a69e5c6, b2c64c1（规范 ac100ef，计划 198fd71） | dependency_revisions: auto-lang=a79b74f15（只读）；WebView2 运行时 158.0.4370.45，webview2-com 0.39.1 | task_ids: T-01, T-02 | evidence: 见 §8 与 D:/autostack/plan-artifacts/plan-007/（`t01/`：`probe/src/main.rs` sha256 前缀 729d3943、`run_t01.py` 10aa0e0f、`suite.log` bdf8cc8a、`run/summary.json` b4e146b8；`t02/`：`cargo-test.log`、`test-service.log`、`test-cli.log`、`test-dual.log`） | blockers: T-03 的联合前置未交付，见 §10 | next_responsible_role: user`
+
+  就绪记录：
+  - 工作项结果：AC-02、AC-03 的服务侧（V-02 全部、V-03 的服务重启与丢失响应、V-05 的隔离主体与旧调用兼容）通过；AC-01、AC-04 及 V-03 的原生中断路径需要真实 AutoScape，未执行。AC-02、AC-03、AC-04 仍为未达成，不交复审。
+  - 未关闭的合同内发现：无。T-01 的实测改变了 §4 对“延迟即暂停”的假设（F03），设计按 §8 T-01 的冻结规则执行，目标、验收与范围不变；SD-01 已写入宿主义务。复审时需据此复核 §4、§5.2 的措辞。
+  - 测试（2026-12-01，dev 构建，`b2c64c1` 之前的 `a69e5c6` 代码加 `b2c64c1` 的健康窗口修正；修正后重跑 `HandoffTests` 5/5、`cargo test` 25/25 与既有健康用例）：
+
+    | Test module / actual scope | Result | Preparation/build | Tests | Total wall time |
+    |---|---|---|---|---|
+    | `cargo test --locked --offline`（`download_core` 单测） | 25/25（22 既有 + 3 新增） | 增量 <5s | 0.21s | 3.8s |
+    | `tests/test_service.py`（`target/debug/downloads-service.exe`） | 22/22（17 既有 + 5 新增） | 复用 dev 产物 | 17.7s | 18.0s |
+    | `tests/test_cli.py`（`target/debug/auto-get.exe`） | 12/12，复用 dev 产物 | 0 | 1.4s | 1.5s |
+    | `tests/test_dual_track.py`（Vue/VM 前门与 FeaturePack 兼容） | 7/7，复用预构建产物 | 0 | 18.2s | 20.6s |
+
+    机器占用：启动回归前曾后台轮询约 6 分钟等待他会话编译结束（23:59–00:06），回归执行期间（00:06–00:07）他会话（`lang-1170` 的 `ace-text-runtime` 构建与 `case-ac-language-parity` 测试）再次启动，未再次等候；结果全部通过。T-01 探针的 11 场景全量运行中 `transfer_cancel` 一例探针未产出报告（驱动 90 s 超时），单独复跑 3/3 通过，原因未定位（同批其余 10 例正常）。
+
+    | New case ID | 行为与判定 | Profile | Actual elapsed seconds | Result / <=10s gate |
+    |---|---|---|---|---|
+    | `store::tests::handoff_confirm_is_transactional_idempotent_and_principal_scoped` | 准备不建任务；同键异参冲突；确认恰建一个任务且重放同 ID；放弃已确认意图报 `HandoffConfirmed`；他主体不可见；放弃后确认报 `HandoffClosed` 且不建任务 | dev | 0.19 | Pass |
+    | `store::tests::handoff_table_is_created_for_databases_from_earlier_plans` | PLAN-006 之前的库结构打开即建 `handoffs` 表，重开后意图仍在 | dev | 0.07 | Pass |
+    | `service::handoff_defaults_tests::production_handoff_window_and_protocol_name_are_fixed` | 协议名 `autoscape.handoff/1`、默认窗口 600000 ms、负夹取为 0 | dev | 0.06 | Pass |
+    | `HandoffTests.test_handoff_health_capability_is_additive` | 健康响应同时含校验算法与 `handoff` 能力，v1 字段不变 | dev 服务 | 0.36（含进程启动与清理） | Pass |
+    | `HandoffTests.test_handoff_prepare_is_invisible_and_confirm_creates_one_task` | 准备后列表/来源/源站请求为空；6 个并发确认同一 `task_id`、仅一个 `created`；文件逐字节等于源；全局窗口同一 ID；同 URL 第二意图为独立任务 | dev 服务 | 1.11 | Pass |
+    | `HandoffTests.test_handoff_named_rejections` | 同键异参 409 `handoff_conflict`、越权路径 403、畸形 ID/URL 400、无操作授权 403、跨主体与未知 ID 404 `handoff_not_found`、放弃后确认 409 `handoff_abandoned`、放弃已确认 409 `handoff_confirmed` | dev 服务 | 0.57 | Pass |
+    | `HandoffTests.test_handoff_expired_intent_refuses_late_confirm` | 窗口内确认成功、窗口外确认 409 `handoff_expired` 且重放准备不重开；健康报告生效的窗口 | dev 服务 | 1.09 | Pass |
+    | `HandoffTests.test_handoff_survives_restart_and_lost_responses` | 丢失准备响应后重启、丢失确认响应后重启，`get` 与重放收敛到同一任务，文件逐字节一致，列表仅一个任务 | dev 服务 | 1.19 | Pass |
+
 ## 10. 待澄清事项
 
 - T-01 先证明锁定的 WebView2 实际运行时可以正向区分可转交下载，给出浏览器原传输停止的可观测证据，以及重启不丢失用户意图的方案。
 - 原生受管通道和服务实例身份尚待 owner 交付。T-01 核实 owner 计划、版本和复现实验；生产签发及真实桌面接入等待这两项前置通过。
 - 联合验收前确认 GET-006 及新增交接版本的正式发布可获取性，记录实际采用的 AutoGet/AutoScape/AutoUI 及 AutoOS pin。
+- **阻塞（2026-12-01）**：T-03 需要 AutoScape 与 AutoUI/AutoOS 的交付，均不在本仓，也都不存在。AutoScape `6711d35` 没有进行中的计划（`docs/plans` 仅 `archived`），其路线图写“后续按本仓取号”；AutoOS `4c7aea5` 未交付 AutoScape 的原生可信通道、服务进程身份和 `auto-scape` 主体签发，[OS082-DAEMON-IDENTITY](../../../auto-os/docs/plans/DEBTS.md) 仍开放。本目标的授权范围是 PLAN-007 与本仓，不包括在其他仓立项。T-04、T-05、T-06、T-07 因此无法开始。
+  - 解除条件（任选其一，需用户决定）：
+    1. 扩展本目标授权，由同一目标在 AutoScape（原生入口、确认界面、回退与交接记录）、AutoUI/AutoOS（可信通道、进程身份、主体签发与组合 pin）各自立项并交付，然后回到 T-03；
+    2. 由各仓 owner 分别交付上述三项，交付后以同一目标 `/goal finish plan 007` 继续 T-03。
+  - 交付 AutoScape 侧时须遵循 §8 T-01 的冻结规则：`Cancel` 后等到 `Interrupted/USER_CANCELED` 再 `confirm`；延迟对象必须存活到决定作出；无手势的脚本下载不能作为验收输入。
