@@ -28,6 +28,9 @@ SCHEMA = "auto-get-release/1"
 HEALTH_INTERFACE = "downloads.fpack/1"
 SERVICE_NAME = "downloads-service.exe"
 CLI_NAME = "auto-get.exe"
+BT_ENGINE_NAME = "engine/aria2c.exe"
+# The engine ships under the GPLv2; its license and provenance must travel with it.
+BT_ENGINE_DEFAULT_MATERIAL = ("COPYING",)
 API_CLIENT_GLUE = "gen/front/vue/src/lib/api.ts"
 # Tracked inputs the desktop launcher reads to generate the app and its proxy.
 LAUNCHER_INPUTS = ("pac.at", "src")
@@ -161,6 +164,19 @@ def pack(args) -> int:
         rel = path.relative_to(root) if path.is_absolute() else path
         emit(root / rel, (Path("app") / rel).as_posix(), "launcher-input")
     emit(glue, f"app/{API_CLIENT_GLUE}", "desktop-api-client-glue")
+    # PLAN-008: the BitTorrent engine is an operator-pinned external artifact.
+    # It is packaged with its license and pinned digest so an installer can
+    # verify it instead of trusting whatever aria2c happens to be on PATH.
+    if args.bt_engine:
+        engine = Path(args.bt_engine).resolve()
+        if not engine.is_file():
+            raise ReleaseError(f"prebuilt engine not found: {engine}")
+        emit(engine, BT_ENGINE_NAME, "torrent-engine")
+        for extra in args.bt_engine_extra or ():
+            material = Path(extra).resolve()
+            if not material.is_file():
+                raise ReleaseError(f"engine material not found: {material}")
+            emit(material, (Path("engine") / material.name).as_posix(), "torrent-engine-material")
 
     manifest = {
         "schema": SCHEMA,
@@ -170,7 +186,7 @@ def pack(args) -> int:
         "health_interface": HEALTH_INTERFACE,
         "source": source,
         "dependencies": [dependency],
-        "hosted_env": HOSTED_ENV,
+        "hosted_env": {**HOSTED_ENV, **({"bt_engine": "DOWNLOADS_BT_ENGINE"} if args.bt_engine else {})},
         "proxy_env": PROXY_ENV,
         "ports": pac_ports((out_dir / "app/pac.at").read_text(encoding="utf-8")),
         "expected_relative_paths": {
@@ -178,7 +194,18 @@ def pack(args) -> int:
             "cli_bin": CLI_NAME if args.cli else None,
             "app_dir": "app",
             "api_client_glue": f"app/{API_CLIENT_GLUE}",
+            "torrent_engine": BT_ENGINE_NAME if args.bt_engine else None,
         },
+        "torrent_engine": (
+            {
+                "path": BT_ENGINE_NAME,
+                "license": "GPL-2.0-or-later",
+                "source": "https://github.com/aria2/aria2/releases/tag/release-1.37.0",
+                "material": [f"engine/{Path(item).name}" for item in (args.bt_engine_extra or [])],
+            }
+            if args.bt_engine
+            else None
+        ),
         "artifacts": artifacts,
     }
     (out_dir / "release-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -189,7 +216,7 @@ def pack(args) -> int:
     return 0
 
 
-def verify_dir(release_dir: Path) -> dict:
+def verify_dir(release_dir: Path) -> dict:  # noqa: C901 - one linear receipt check
     manifest_path = release_dir / "release-manifest.json"
     failures = []
     if not manifest_path.is_file():
@@ -218,6 +245,17 @@ def verify_dir(release_dir: Path) -> dict:
         rel = expected.get(key)
         if not rel or not (release_dir / rel).exists():
             failures.append(f"expected relative path missing: {key}={rel!r}")
+    engine = manifest.get("torrent_engine")
+    if engine:
+        # A shipped engine must be present, carry its license material, and be
+        # hash-pinned by the artifact list (checked above).
+        if not (release_dir / engine["path"]).is_file():
+            failures.append(f"torrent engine missing: {engine['path']}")
+        for rel in engine.get("material", []):
+            if not (release_dir / rel).is_file():
+                failures.append(f"torrent engine material missing: {rel}")
+        if engine.get("path") not in listed:
+            failures.append("torrent engine is not hash-pinned in the artifact list")
     extras = sorted(
         p.relative_to(release_dir).as_posix()
         for p in release_dir.rglob("*")
@@ -228,15 +266,27 @@ def verify_dir(release_dir: Path) -> dict:
     health = None
     daemon = release_dir / expected.get("daemon_bin", SERVICE_NAME)
     if daemon.is_file() and not failures:
-        health = check_live_health(daemon, manifest.get("health_interface"))
+        # The engine is optional: a release without it is still a plain HTTP
+        # download target, and its health reply must not claim BitTorrent.
+        health = check_live_health(
+            daemon,
+            manifest.get("health_interface"),
+            (release_dir / engine["path"]) if engine else None,
+        )
         if not health["ok"]:
             failures.append(f"released service health check failed: {health}")
+        elif engine and not health.get("capabilities", {}).get("bittorrent"):
+            failures.append("released service does not advertise BitTorrent although an engine shipped")
     return {"ok": not failures, "release_dir": str(release_dir), "version": manifest.get("version"),
             "artifacts_checked": len(listed), "health": health, "failures": failures}
 
 
-def check_live_health(service: Path, interface: str) -> dict:
-    """Start the released binary in hosted mode on a throwaway port and read its health."""
+def check_live_health(service: Path, interface: str, engine: Path | None = None) -> dict:
+    """Start the released binary in hosted mode on a throwaway port and read its health.
+
+    When an engine ships with the release it is passed through the hosted
+    environment, so the capability the receipt claims is the one observed.
+    """
     with tempfile.TemporaryDirectory(prefix="auto-get-release-verify-") as tmp:
         tmp_path = Path(tmp)
         policy = tmp_path / "policy.json"
@@ -246,6 +296,8 @@ def check_live_health(service: Path, interface: str) -> dict:
             port = probe.getsockname()[1]
         env = {**os.environ, HOSTED_ENV["marker"]: "1", HOSTED_ENV["port"]: str(port),
                HOSTED_ENV["data_dir"]: str(tmp_path / "data"), HOSTED_ENV["policy"]: str(policy)}
+        if engine is not None:
+            env["DOWNLOADS_BT_ENGINE"] = str(engine)
         proc = subprocess.Popen([str(service)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 5.0
@@ -271,6 +323,7 @@ def check_live_health(service: Path, interface: str) -> dict:
                     proc.kill()
         ok = body is not None and body.get("status") == "ok" and body.get("interface") == interface
         return {"ok": ok, "interface": (body or {}).get("interface"), "status": (body or {}).get("status"),
+                "capabilities": (body or {}).get("capabilities"),
                 "exit_code": proc.returncode, "data_dir_files": data_files}
 
 
@@ -315,11 +368,15 @@ def main() -> int:
             p.add_argument("--profile", choices=["release", "dev"], default="release")
             p.add_argument("--skip-app-gen", action="store_true", help="do not run `auto build`; the API-client glue must already exist")
             p.add_argument("--build-log", help="write build output here instead of stderr")
+            p.add_argument("--bt-engine", help="prebuilt aria2c.exe to ship for BitTorrent support")
+            p.add_argument("--bt-engine-extra", nargs="*", default=[], metavar="FILE", help="engine distribution material to ship beside it (license, notices)")
         else:
             p.add_argument("--service", required=True, help="prebuilt downloads-service binary")
             p.add_argument("--cli", help="prebuilt auto-get CLI binary")
             p.add_argument("--app", default=str(Path(__file__).resolve().parent.parent), help="app directory carrying pac.at, src/ and the generated API client")
             p.add_argument("--source-root", help="checkout used for source identity (default: this repository)")
+            p.add_argument("--bt-engine", help="prebuilt aria2c.exe to ship for BitTorrent support")
+            p.add_argument("--bt-engine-extra", nargs="*", default=[], metavar="FILE", help="engine distribution material to ship beside it (license, notices)")
     v = sub.add_parser("verify", help="re-check a release directory against its receipt (never compiles)")
     v.add_argument("release_dir")
     args = parser.parse_args()

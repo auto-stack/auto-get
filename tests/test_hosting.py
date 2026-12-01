@@ -495,6 +495,33 @@ class HostingCase(unittest.TestCase):
         self.assertTrue(any("missing artifact app/gen/front/vue/src/lib/api.ts" in f for f in failures), failures)
         self.assertTrue(any("expected relative path missing: api_client_glue" in f for f in failures), failures)
 
+        # PLAN-008: an engine ships with its license, is hash-pinned, and the
+        # receipt's hosted env tells the launcher where it is. A release without
+        # an engine stays a valid plain download target.
+        engine_dir = self.root / "engine-src"
+        engine_dir.mkdir()
+        engine = engine_dir / "aria2c.exe"
+        engine.write_bytes(b"engine-binary")
+        license_copy = engine_dir / "COPYING"
+        license_copy.write_bytes(b"GPL v2 text")
+        with_engine = subprocess.run(
+            common + ["pack", "--out", str(self.root / "release-engine"), "--service", str(SERVICE_BIN),
+                      "--cli", str(CLI_BIN), "--allow-dirty", "--bt-engine", str(engine),
+                      "--bt-engine-extra", str(license_copy)],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=8)
+        self.assertEqual(with_engine.returncode, 0, with_engine.stderr)
+        engine_manifest = json.loads(
+            (Path(json.loads(with_engine.stdout.strip().splitlines()[-1])["release_dir"])
+             / "release-manifest.json").read_text(encoding="utf-8"))
+        shipped = {a["path"]: a for a in engine_manifest["artifacts"]}
+        self.assertEqual(shipped["engine/aria2c.exe"]["role"], "torrent-engine")
+        self.assertEqual(shipped["engine/COPYING"]["role"], "torrent-engine-material")
+        self.assertEqual(engine_manifest["torrent_engine"]["material"], ["engine/COPYING"])
+        self.assertEqual(engine_manifest["expected_relative_paths"]["torrent_engine"], "engine/aria2c.exe")
+        self.assertEqual(engine_manifest["hosted_env"]["bt_engine"], "DOWNLOADS_BT_ENGINE")
+        self.assertIsNone(manifest["torrent_engine"])
+        self.assertNotIn("bt_engine", manifest["hosted_env"])
+
         # Failure diagnostics: no glue, and never silently overwrite an existing release.
         empty_app = self.root / "empty-app"
         (empty_app / "src").mkdir(parents=True)
