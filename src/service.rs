@@ -36,6 +36,13 @@ pub enum ServiceError {
     Conflict(String),
     Internal(String),
     Handoff(HandoffError),
+    Hls(crate::hls::Error),
+}
+
+impl From<crate::hls::Error> for ServiceError {
+    fn from(error: crate::hls::Error) -> Self {
+        Self::Hls(error)
+    }
 }
 
 impl From<PolicyError> for ServiceError {
@@ -85,7 +92,8 @@ pub struct DownloadService {
     max_per_origin: usize,
     active: Mutex<HashMap<String, ActiveWorker>>,
     limits: TransferLimits,
-    budget: Arc<OriginBudget>,
+    pub(crate) budget: Arc<OriginBudget>,
+    pub(crate) hls: Option<crate::hls_service::Config>,
     handoff_ttl_ms: i64,
     /// BitTorrent limits; the engine is absent unless the host configured one.
     pub(crate) bt: BtLimits,
@@ -114,7 +122,7 @@ fn paused_with_set(set: &SegmentSet) -> EngineOutcome {
     })
 }
 
-fn record_intent(
+pub(crate) fn record_intent(
     store: &Mutex<TaskStore>,
     task_id: &str,
     version: i64,
@@ -185,6 +193,7 @@ impl DownloadService {
             budget,
             handoff_ttl_ms: DEFAULT_HANDOFF_TTL_MS,
             bt: BtLimits::default(),
+            hls: None,
             data_dir,
         });
         Ok(svc)
@@ -280,6 +289,8 @@ impl DownloadService {
     ) {
         let outcome = if task.source_type == "bittorrent" {
             self.run_torrent(&mut task, &control).await
+        } else if task.source_type == "hls" {
+            self.run_hls(&mut task, &control).await
         } else {
             self.execute(&mut task, &control).await
         };
@@ -373,6 +384,14 @@ impl DownloadService {
                         crate::bt_publish::remove_staging(&staging);
                     }
                 }
+            }
+        }
+        if task.source_type == "hls" {
+            let store = self.store_lock();
+            if store.get_task_internal(&task.task_id).ok().flatten().is_some_and(|latest| {
+                matches!(latest.state, TaskState::Completed | TaskState::Canceled)
+            }) {
+                crate::hls_service::cleanup(&store, &task);
             }
         }
         done_notify.notify_waiters();
@@ -1021,7 +1040,7 @@ impl DownloadService {
                     Some("pause"),
                 )?);
             }
-            TaskState::Running => {
+            TaskState::Running | TaskState::Verifying if task.source_type == "hls" || task.state == TaskState::Running => {
                 let worker_info = {
                     let active = self.active.lock().expect("active lock");
                     active
@@ -1129,18 +1148,14 @@ impl DownloadService {
                 }
                 let _ = fs::remove_file(self.meta_file(&task.task_id));
                 let _ = fs::remove_dir_all(self.fetch_dir(&task.task_id));
-                Ok(store.transition_state(
-                    &task.task_id,
-                    task.version,
-                    TaskState::Canceled,
-                    task.bytes_written,
-                    task.total_bytes,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("cancel"),
-                )?)
+                let outcome = store.transition_state(
+                    &task.task_id, task.version, TaskState::Canceled, task.bytes_written,
+                    task.total_bytes, None, None, None, None, Some("cancel"),
+                )?;
+                if task.source_type == "hls" {
+                    crate::hls_service::cleanup(&store, &task);
+                }
+                Ok(outcome)
             }
             TaskState::Running | TaskState::Verifying => {
                 let worker_info = {
@@ -1163,6 +1178,15 @@ impl DownloadService {
                     }
                 }
                 self.get_for_op(caller, task_id, "cancel")
+            }
+            TaskState::Failed if task.source_type == "hls" => {
+                let mut store = self.store_lock();
+                let outcome = store.transition_state(
+                    &task.task_id, task.version, TaskState::Canceled, task.bytes_written,
+                    task.total_bytes, None, None, None, None, Some("cancel"),
+                )?;
+                crate::hls_service::cleanup(&store, &task);
+                Ok(outcome)
             }
             TaskState::Failed if task.source_type == "bittorrent" => {
                 let mut store = self.store_lock();

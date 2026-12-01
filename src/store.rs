@@ -339,6 +339,16 @@ impl TaskStore {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (owner_principal, handoff_id)
             );
+            CREATE TABLE IF NOT EXISTS hls_plans (
+                task_id TEXT PRIMARY KEY,
+                plan TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS hls_parts (
+                task_id TEXT NOT NULL,
+                idx INTEGER NOT NULL,
+                checkpoint TEXT NOT NULL,
+                PRIMARY KEY (task_id, idx)
+            );
             CREATE TABLE IF NOT EXISTS segments (
                 task_id TEXT NOT NULL,
                 gen INTEGER NOT NULL,
@@ -449,6 +459,10 @@ impl TaskStore {
     }
 
     pub fn submit_task(&mut self, input: NewTaskInput) -> Result<(TaskRecord, bool), StoreError> {
+        self.submit_with_hls(input, None)
+    }
+
+    pub(crate) fn submit_with_hls(&mut self, input: NewTaskInput, hls: Option<&str>) -> Result<(TaskRecord, bool), StoreError> {
         let existing: Option<TaskRecord> = self
             .conn
             .query_row(
@@ -471,11 +485,34 @@ impl TaskStore {
         let task_id = random_id("tsk_");
         let tx = self.conn.transaction()?;
         Self::insert_new_task(&tx, &input, &task_id)?;
+        if let Some(plan) = hls {
+            tx.execute("INSERT INTO hls_plans (task_id, plan) VALUES (?1, ?2)", params![task_id, plan])?;
+        }
         tx.commit()?;
         let task = self
             .get_task_internal(&task_id)?
             .ok_or(StoreError::NotFound)?;
         Ok((task, true))
+    }
+
+    pub(crate) fn hls_plan(&self, id: &str) -> Result<String, StoreError> {
+        Ok(self.conn.query_row("SELECT plan FROM hls_plans WHERE task_id = ?1", [id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn hls_parts(&self, id: &str) -> Result<Vec<(usize, String)>, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT idx, checkpoint FROM hls_parts WHERE task_id = ?1 ORDER BY idx")?;
+        let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn save_hls_part(&self, id: &str, idx: usize, checkpoint: &str) -> Result<(), StoreError> {
+        self.conn.execute("INSERT OR REPLACE INTO hls_parts (task_id, idx, checkpoint) VALUES (?1, ?2, ?3)", params![id, idx, checkpoint])?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_hls_parts(&self, id: &str) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM hls_parts WHERE task_id = ?1", [id])?;
+        Ok(())
     }
 
     /// Insert a queued task and its `submit` receipt inside `tx`.
@@ -1399,8 +1436,16 @@ impl TaskStore {
 
         let mut recovered = 0usize;
         for task in candidates {
+            let hls = (task.source_type == "hls").then(|| task.task_id.clone());
             if self.recover_task(task)? {
                 recovered += 1;
+            }
+            if let Some(id) = hls {
+                if let Some(task) = self.get_task_internal(&id)? {
+                    if task.state == TaskState::Completed {
+                        crate::hls_service::cleanup(self, &task);
+                    }
+                }
             }
         }
         Ok(recovered)
@@ -1457,7 +1502,10 @@ impl TaskStore {
         if let Some(intent) = task.publish_intent.clone() {
             let stage = intent.stage_path.clone();
             // A stage outside the task's own staging is neither linked nor removed.
-            let pending = if crate::segments::is_owned_staging(
+            let hls_stage = task.source_type == "hls"
+                && intent.stage_path == crate::hls_service::output_stage(target_path, &task.task_id)
+                && crate::hls_service::safe_staging(&intent.stage_path, false).is_ok();
+            let pending = if hls_stage || crate::segments::is_owned_staging(
                 &task.task_id,
                 target_path,
                 &intent.stage_path,
@@ -1515,6 +1563,16 @@ impl TaskStore {
                     destination_taken(self, &task, "destination exists")
                 }
                 PendingPublish::Lost => fresh(self, &task),
+            };
+        }
+
+        if task.source_type == "hls" {
+            return if fs::symlink_metadata(target_path).is_ok() {
+                destination_taken(self, &task, "destination exists without publish evidence")
+            } else if task.state == TaskState::Queued {
+                Ok(false)
+            } else {
+                self.settle(&task, TaskState::Queued, task.bytes_written, None, None, None, None, None, "recover_hls")
             };
         }
 

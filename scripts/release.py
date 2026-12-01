@@ -31,6 +31,21 @@ CLI_NAME = "auto-get.exe"
 BT_ENGINE_NAME = "engine/aria2c.exe"
 # The engine ships under the GPLv2; its license and provenance must travel with it.
 BT_ENGINE_DEFAULT_MATERIAL = ("COPYING",)
+HLS_DIRECTORY = "engine/hls"
+HLS_PROTOCOL = "autoget.hls/1"
+HLS_RELEASE = {
+    "version": "8.1.2-essentials_build",
+    "license": "GPL-3.0-or-later",
+    "build": "https://github.com/GyanD/codexffmpeg/releases/tag/8.1.2",
+    "source": "https://github.com/FFmpeg/FFmpeg/commit/38b88335f9",
+    "archive_sha256": "e25b682664025d49034c981afb4bae36238a40f29a3cc1c713ad9a8b5b3528f6",
+}
+HLS_FILES = {
+    "bin/ffmpeg.exe": "1326dde4c84ff1f96fe6b8916c5bed29e163e9b5dccf995f6f3db069d143ec5e",
+    "bin/ffprobe.exe": "b49ccc7c6547b141ad5a2f6ec69cc04323d7133d7704d70b331b904c63eecb07",
+    "LICENSE": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+    "README.txt": "9172433fb251059a58d2ff11ba8c6132e04819136ed96e809563911ff0d13816",
+}
 API_CLIENT_GLUE = "gen/front/vue/src/lib/api.ts"
 # Tracked inputs the desktop launcher reads to generate the app and its proxy.
 LAUNCHER_INPUTS = ("pac.at", "src")
@@ -142,6 +157,13 @@ def pack(args) -> int:
     source = source_identity(repo, args.allow_dirty)
     dependency = dependency_identity(Path(__file__).resolve().parent.parent, args.auto_lang)
 
+    hls_root = Path(args.hls_tools).resolve() if args.hls_tools else None
+    if hls_root is not None:
+        for name, digest in HLS_FILES.items():
+            file = hls_root / name
+            if not file.is_file() or sha256_file(file) != digest:
+                raise ReleaseError(f"missing or unpinned FFmpeg 8.1.2 artifact: {name}")
+
     out_dir.mkdir(parents=True)
     artifacts = []
 
@@ -178,6 +200,11 @@ def pack(args) -> int:
                 raise ReleaseError(f"engine material not found: {material}")
             emit(material, (Path("engine") / material.name).as_posix(), "torrent-engine-material")
 
+    if hls_root is not None:
+        for name in HLS_FILES:
+            role = "hls-tool" if name.startswith("bin/") else "hls-distribution-material"
+            emit(hls_root / name, f"{HLS_DIRECTORY}/{Path(name).name}", role)
+
     manifest = {
         "schema": SCHEMA,
         "product": "auto-get",
@@ -196,6 +223,7 @@ def pack(args) -> int:
             "api_client_glue": f"app/{API_CLIENT_GLUE}",
             "torrent_engine": BT_ENGINE_NAME if args.bt_engine else None,
         },
+        "hls_tools": {**HLS_RELEASE, "directory": HLS_DIRECTORY} if hls_root is not None else None,
         "torrent_engine": (
             {
                 "path": BT_ENGINE_NAME,
@@ -263,6 +291,18 @@ def verify_dir(release_dir: Path) -> dict:  # noqa: C901 - one linear receipt ch
     )
     if extras:
         failures.append(f"unlisted files present: {extras}")
+    hls = manifest.get("hls_tools")
+    hls_listed = any(path.startswith(f"{HLS_DIRECTORY}/") for path in listed)
+    if bool(hls) != hls_listed:
+        failures.append("HLS artifacts and declaration disagree")
+    if hls_listed:
+        if hls != {**HLS_RELEASE, "directory": HLS_DIRECTORY}:
+            failures.append("unexpected HLS build provenance")
+        for name, digest in HLS_FILES.items():
+            rel = f"{HLS_DIRECTORY}/{Path(name).name}"
+            file = release_dir / rel
+            if rel not in listed or not file.is_file() or sha256_file(file) != digest:
+                failures.append(f"missing or unpinned HLS artifact: {rel}")
     health = None
     daemon = release_dir / expected.get("daemon_bin", SERVICE_NAME)
     if daemon.is_file() and not failures:
@@ -277,6 +317,9 @@ def verify_dir(release_dir: Path) -> dict:  # noqa: C901 - one linear receipt ch
             failures.append(f"released service health check failed: {health}")
         elif engine and not health.get("capabilities", {}).get("bittorrent"):
             failures.append("released service does not advertise BitTorrent although an engine shipped")
+        hls_protocol = (health.get("capabilities") or {}).get("hls", {}).get("protocol")
+        if hls_protocol != (HLS_PROTOCOL if hls else None):
+            failures.append("released HLS capability disagrees with receipt")
     return {"ok": not failures, "release_dir": str(release_dir), "version": manifest.get("version"),
             "artifacts_checked": len(listed), "health": health, "failures": failures}
 
@@ -296,6 +339,7 @@ def check_live_health(service: Path, interface: str, engine: Path | None = None)
             port = probe.getsockname()[1]
         env = {**os.environ, HOSTED_ENV["marker"]: "1", HOSTED_ENV["port"]: str(port),
                HOSTED_ENV["data_dir"]: str(tmp_path / "data"), HOSTED_ENV["policy"]: str(policy)}
+        env.pop("DOWNLOADS_HLS_TOOLS", None)
         if engine is not None:
             env["DOWNLOADS_BT_ENGINE"] = str(engine)
         proc = subprocess.Popen([str(service)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
@@ -364,6 +408,7 @@ def main() -> int:
         p.add_argument("--force", action="store_true", help="replace an existing release directory")
         p.add_argument("--allow-dirty", action="store_true", help="pack a dirty source tree (recorded in the receipt)")
         p.add_argument("--auto-lang", help="auto-lang checkout providing a2r-std (default: AUTO_LANG_ROOT, then ../auto-lang)")
+        p.add_argument("--hls-tools", help="extracted pinned FFmpeg 8.1.2 Essentials build with bin/, LICENSE and README.txt")
         if name == "build":
             p.add_argument("--profile", choices=["release", "dev"], default="release")
             p.add_argument("--skip-app-gen", action="store_true", help="do not run `auto build`; the API-client glue must already exist")

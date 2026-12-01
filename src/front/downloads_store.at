@@ -1,6 +1,7 @@
 // downloads_store.at — State store for Standalone Download Center.
 use back.api: dc_health, dc_snapshot, dc_submit, dc_submit_checked, dc_action, dc_open_dir
 use back.api: dc_torrent_import, dc_torrent_manifest, dc_torrent_select
+use back.api: dc_hls_preview, dc_hls_confirm, dc_hls_progress
 use components.fp_download_list: FpTaskView
 
 type SourceNavItem {
@@ -250,6 +251,9 @@ fn source_host_of(sref str, stype str) str {
         }
         return "种子文件"
     }
+    if stype == "hls" {
+        return "HLS · " + url_host(sref)
+    }
     return url_host(sref)
 }
 
@@ -275,6 +279,11 @@ type TorrentPick {
     path str
     size_label str
     checked bool
+}
+
+type HlsChoice {
+    index int
+    label str
 }
 
 store DownloadsStore {
@@ -343,6 +352,12 @@ store DownloadsStore {
         var new_kind str = ""
         var new_torrent_path str = ""
         var new_magnet str = ""
+        var hls_available bool = false
+        var hls_revision str = ""
+        var hls_request_id str = ""
+        var hls_choices []HlsChoice = []
+        var hls_selected int = 0
+        var sel_hls_summary str = ""
 
         // Manifest of the task awaiting selection, when one is selected.
         var sel_is_torrent bool = false
@@ -468,6 +483,14 @@ store DownloadsStore {
         }
 
         .OpenNewDialog -> {
+            .hls_available = false
+            try {
+                let health = to_obj(dc_health())
+                .hls_available = health.capabilities.hls.protocol == "autoget.hls/1"
+            } catch { }
+            if !.hls_available && .new_kind == "hls" {
+                .new_kind = ""
+            }
             .new_dialog_open = true
             .new_error = ""
             if .new_request_id == "" {
@@ -482,6 +505,8 @@ store DownloadsStore {
         }
 
         .EditNewUrl(v) -> {
+            .hls_revision = ""
+            .hls_choices = []
             .new_url = v
         }
 
@@ -507,6 +532,8 @@ store DownloadsStore {
         .PickImportKind(kind) -> {
             .new_error = ""
             .new_kind = kind
+            .hls_revision = ""
+            .hls_choices = []
             if kind != "magnet" {
                 .new_magnet = ""
             }
@@ -626,13 +653,49 @@ store DownloadsStore {
             .pick_error = ""
         }
 
+        .PreviewHls -> {
+            .hls_revision = ""
+            .hls_choices = []
+            .hls_selected = 0
+            .new_error = ""
+            try {
+                let doc = to_obj(dc_hls_preview(.new_url))
+                if doc.ok == true {
+                    for choice in doc.preview.choices {
+                        var label str = "" + choice.label
+                        if label == "Source quality" { label = "源清晰度" }
+                        if choice.audio_language != null {
+                            label = label + " · " + choice.audio_language
+                        }
+                        let index int = choice.id
+                        .hls_choices.push(HlsChoice {index: index, label: label})
+                        if choice.default == true { .hls_selected = index }
+                    }
+                    .hls_revision = "" + doc.preview.revision
+                    .hls_request_id = "" + doc.preview.request_id
+                } else {
+                    .new_error = "" + doc.message
+                }
+            } catch {
+                .new_error = "无法读取 HLS 清单"
+            }
+        }
+
+        .ChooseHls(index) -> { .hls_selected = index }
+
         .SubmitNew -> {
             if .new_request_id == "" {
                 .req_seq = .req_seq + 1
                 .new_request_id = `dc-req-${.req_seq}`
             }
             var res_raw str = ""
-            if .new_kind == "torrent" {
+            if .new_kind == "hls" {
+                if .hls_revision == "" || .hls_selected == 0 {
+                    .new_error = "请先读取清单并选择视频轨道"
+                    return
+                }
+                res_raw = dc_hls_confirm(.hls_request_id, .new_url, .new_filename, .hls_revision, .hls_selected)
+            } else if .new_kind == "torrent" {
                 res_raw = dc_torrent_import(.new_request_id, "torrent", .new_torrent_path, "")
             } else {
                 if .new_kind == "magnet" {
@@ -668,6 +731,8 @@ store DownloadsStore {
                 .new_kind = ""
                 .new_torrent_path = ""
                 .new_magnet = ""
+                .hls_revision = ""
+                .hls_choices = []
                 if new_tid != "" {
                     .selected_id = new_tid
                 }
@@ -939,7 +1004,9 @@ store DownloadsStore {
                         }
 
                         let awaiting bool = st == "awaiting_selection"
-                        let can_p bool = st == "queued" || st == "resolving" || st == "running"
+                        let can_p bool = st == "queued" || st == "resolving" || st == "running" || (stype == "hls" && st == "verifying")
+                        var display_state str = state_label_of(st)
+                        if stype == "hls" && st == "verifying" { display_state = "正在合并 MP4" }
                         let can_r bool = st == "paused"
                         let can_c bool = st == "queued" || st == "resolving" || st == "running" || st == "verifying" || st == "paused" || awaiting
                         let can_rt bool = st == "failed" || st == "canceled"
@@ -988,7 +1055,7 @@ store DownloadsStore {
                             save_dir: path_parent(target),
                             managed_target: target,
                             state: st,
-                            state_label: state_label_of(st),
+                            state_label: display_state,
                             bytes_written: bw,
                             total_bytes: tb,
                             progress_pct: pct,
@@ -1042,6 +1109,7 @@ store DownloadsStore {
 
         .SyncSelection -> {
             .has_selection = false
+            .sel_hls_summary = ""
             for t in .tasks {
                 if t.task_id == .selected_id {
                     .has_selection = true
@@ -1075,6 +1143,20 @@ store DownloadsStore {
                     .sel_awaiting_selection = t.primary_action == "open_pick"
                     .sel_is_torrent = t.host_domain == "磁力链接" || t.host_domain == "种子文件"
                     .sel_seed_note = ""
+                    if str_find(t.host_domain, "HLS · ") == 0 {
+                        try {
+                            let hls_doc = to_obj(dc_hls_progress(t.task_id))
+                            if hls_doc.ok == true {
+                                let progress = hls_doc.progress
+                                var label str = "" + progress.label
+                                if label == "Source quality" { label = "源清晰度" }
+                                .sel_hls_summary = label + " · " + progress.completed_parts + "/" + progress.total_parts + " 个分片"
+                                if t.state == "verifying" {
+                                    .sel_hls_summary = .sel_hls_summary + " · 正在合并 MP4"
+                                }
+                            }
+                        } catch { }
+                    }
                     .sel_primary_action = t.primary_action
                     .sel_primary_label = t.primary_label
                 }

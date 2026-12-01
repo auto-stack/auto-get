@@ -28,6 +28,12 @@ python tests/test_bittorrent_desktop.py
 python tests/test_dual_track.py
 ```
 
+## Windows 下载中心的 HLS 点播
+
+安装带媒体工具的 AutoGet 包后，新建下载时选择「HLS 视频」，输入未加密的点播清单，再选画质和音轨。任务完成后可在下载中心定位 MP4。用独立服务调试时，传入 `--hls-tools-dir` 指向固定版 FFmpeg 8.1.2 的 `bin`。打包时用 `--hls-tools` 指向解压后的发行包根目录，服务会从随包的 `engine/hls` 获取工具。
+
+HLS 自动化验证使用预构建服务与合成媒体。先用 `python scripts/prepare_hls_fixture.py <ffmpeg.exe> <fixture-dir>` 生成样例，再设置 `HLS_TOOLS` 和 `HLS_FIXTURE` 执行 `python tests/test_hls.py`。实际界面测试还需要用当前源码生成的 Vue 静态构建，将其路径设为 `HLS_DESKTOP_DIST` 后执行 `python tests/test_hls_desktop.py`。设置 `HLS_DESKTOP_REAL_LOCATE=1` 时会在当前 Windows 会话打开 Explorer 并检查选中项。
+
 ## 文档
 
 - [HTTP CLI 规范](docs/specs/http-cli.md)
@@ -42,4 +48,5 @@ python tests/test_dual_track.py
 - [PLAN-006 · HTTP 单文件并行分片与整文件校验](docs/plans/archived/006-http-single-file-parallel-ranges.md)
 - [PLAN-007 · 浏览器下载交接协议与 AutoScape 首接](docs/plans/archived/007-browser-download-handoff.md)
 - [PLAN-008 · AutoGet BitTorrent 首版](docs/plans/archived/008-bittorrent-downloads.md)
+- [PLAN-009 · HLS 点播下载首版](docs/plans/009-hls-vod-downloads.md)
 - [AutoOS 原计划迁移记录](../auto-os/docs/plans/archive/081-auto-get.md)

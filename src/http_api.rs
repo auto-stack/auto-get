@@ -81,6 +81,8 @@ struct Envelope {
     /// Directory a BitTorrent result is published into.
     #[serde(default)]
     target_dir: Option<String>,
+    revision: Option<String>,
+    selection: Option<usize>,
 }
 
 fn parse_scope(scope: Option<&str>) -> Result<bool, ServiceError> {
@@ -257,6 +259,9 @@ fn health_payload(service: &Arc<DownloadService>) -> Value {
             "prepare_ttl_ms": service.handoff_ttl_ms(),
         },
     });
+    if service.hls_available() {
+        capabilities["hls"] = json!({"protocol": crate::hls::PROTOCOL});
+    }
     if service.bt_available() {
         capabilities["bittorrent"] = json!({"protocol": BT_PROTOCOL, "seed_time": 0});
     }
@@ -282,6 +287,10 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
         "/api/handoff/confirm" => "handoff_confirm",
         "/api/handoff/get" => "handoff_get",
         "/api/handoff/abandon" => "handoff_abandon",
+        "/api/hls/preview" => "hls_preview",
+        "/api/hls/confirm" => "hls_confirm",
+        "/api/hls/get" => "hls_get",
+        "/api/hls/reveal" => "hls_reveal",
         "/api/torrents/import" => "torrents_import",
         "/api/torrents/get" => "torrents_get",
         "/api/torrents/select" => "torrents_select",
@@ -291,8 +300,8 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
     // BitTorrent uses the same operations as plain downloads: an import and a
     // selection are task writes (`submit`), and a manifest read is `get`.
     let auth_op = match op {
-        "torrents_import" | "torrents_select" => "submit",
-        "torrents_get" => "get",
+        "torrents_import" | "torrents_select" | "hls_preview" | "hls_confirm" => "submit",
+        "torrents_get" | "hls_get" | "hls_reveal" => "get",
         other => other,
     };
     let caller = match op {
@@ -305,6 +314,44 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
     };
 
     match op {
+        "hls_preview" => {
+            let Some(url) = env.url else {
+                return (400, json!({"error": "invalid_request", "message": "url is required"}));
+            };
+            match service.preview_hls(&caller, &url).await {
+                Ok(preview) => (200, json!({"ok": true, "preview": preview})),
+                Err(error) => map_error(error),
+            }
+        }
+        "hls_confirm" => {
+            let (Some(request_id), Some(url), Some(target), Some(revision), Some(selection)) =
+                (env.request_id, env.url, env.target, env.revision, env.selection) else {
+                return (400, json!({"error": "invalid_request", "message": "request_id, url, target, revision and selection are required"}));
+            };
+            let input = crate::hls_service::Confirm { request_id, url, target: PathBuf::from(target), revision, selection };
+            match service.confirm_hls(&caller, input).await {
+                Ok((task, created)) => (200, json!({"ok": true, "created": created, "task": task})),
+                Err(error) => map_error(error),
+            }
+        }
+        "hls_reveal" => {
+            let Some(task_id) = env.task_id else {
+                return (400, json!({"error": "invalid_request", "message": "task_id is required"}));
+            };
+            match service.reveal_hls(&caller, &task_id).await {
+                Ok(path) => (200, json!({"ok": true, "path": path})),
+                Err(error) => map_error(error),
+            }
+        }
+        "hls_get" => {
+            let Some(task_id) = env.task_id else {
+                return (400, json!({"error": "invalid_request", "message": "task_id is required"}));
+            };
+            match service.hls_progress(&caller, &task_id) {
+                Ok(progress) => (200, json!({"ok": true, "progress": progress})),
+                Err(error) => map_error(error),
+            }
+        }
         "submit" => {
             let checksum = match parse_checksum(env.checksum) {
                 Ok(checksum) => checksum,
@@ -578,6 +625,15 @@ fn map_error(error: ServiceError) -> (u16, Value) {
         }
         ServiceError::PermissionDenied(msg) => {
             (403, json!({"error": "permission_denied", "message": msg}))
+        }
+        ServiceError::Hls(crate::hls::Error(code, message)) => {
+            let status = match code {
+                "hls_source_changed" | "hls_engine_unavailable" => 409,
+                "hls_network_policy" => 403,
+                "hls_storage" | "hls_staging_io" | "hls_reveal" => 500,
+                _ => 400,
+            };
+            (status, json!({"error": code, "message": message}))
         }
         ServiceError::NotFound => (404, json!({"error": "not_found"})),
         ServiceError::Conflict(msg) => (409, json!({"error": "conflict", "message": msg})),

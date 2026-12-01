@@ -75,6 +75,21 @@ pub fn dc_torrent_select(task_id str, files_csv str) str {
     return db.dc_torrent_select(task_id, files_csv)
 }
 
+#[api(method = "POST", path = "/api/dc/hls_preview")]
+pub fn dc_hls_preview(url str) str {
+    return db.dc_hls_preview(url)
+}
+
+#[api(method = "POST", path = "/api/dc/hls_confirm")]
+pub fn dc_hls_confirm(request_id str, url str, filename str, revision str, selection int) str {
+    return db.dc_hls_confirm(request_id, url, filename, revision, selection)
+}
+
+#[api(method = "POST", path = "/api/dc/hls_progress")]
+pub fn dc_hls_progress(task_id str) str {
+    return db.dc_hls_progress(task_id)
+}
+
 #[api(method = "POST", path = "/api/dc/action")]
 pub fn dc_action(task_id str, action str) str {
     return db.dc_action(task_id, action)

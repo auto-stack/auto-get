@@ -24,6 +24,8 @@ widget App {
         RunDetailAction(str),
         // PLAN-008: BitTorrent import and file selection.
         PickImportKind(str),
+        PreviewHls,
+        ChooseHls(int),
         EditMagnet(str),
         EditTorrentPath(str),
         TogglePick(int),
@@ -155,10 +157,18 @@ widget App {
                                     placeholder: "保存文件名（可选）"
                                     style: "w-48 h-9 px-3 rounded-md border border-border bg-background text-sm text-foreground outline-none focus:border-primary"
                                 }
-                                button {
-                                    onclick: .SubmitNew
-                                    style: "h-9 w-auto border-0 px-4 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 cursor-pointer"
-                                    text "开始下载" { style: "text-xs font-medium" }
+                                if .store.new_kind == "hls" && .store.hls_revision == "" {
+                                    button {
+                                        onclick: .PreviewHls
+                                        style: "h-9 border-0 px-4 rounded-md bg-primary text-primary-foreground cursor-pointer"
+                                        text "读取清单" { style: "text-xs font-medium" }
+                                    }
+                                } else {
+                                    button {
+                                        onclick: .SubmitNew
+                                        style: "h-9 border-0 px-4 rounded-md bg-primary text-primary-foreground cursor-pointer"
+                                        text "开始下载" { style: "text-xs font-medium" }
+                                    }
                                 }
                                 button {
                                     onclick: .CloseNewDialog
@@ -182,6 +192,13 @@ widget App {
                                         onclick: .PickImportKind("")
                                         style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-foreground hover:bg-accent cursor-pointer"
                                         text "链接" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.hls_available {
+                                    button {
+                                        onclick: .PickImportKind("hls")
+                                        style: "h-8 border border-border px-3 rounded-md bg-background hover:bg-accent cursor-pointer"
+                                        text "HLS 视频" { style: "text-xs" }
                                     }
                                 }
                                 if .store.new_kind == "torrent" {
@@ -227,7 +244,31 @@ widget App {
                                     style: "w-full h-9 px-3 rounded-md border border-border bg-background text-sm text-foreground outline-none focus:border-primary"
                                 }
                             }
-                            if .store.new_kind != "" {
+                            if .store.new_kind == "hls" {
+                                text "输入未加密的点播清单链接，可指定 .mp4 文件名。" { style: "text-xs text-muted-foreground" }
+                                if .store.hls_revision != "" {
+                                    row {
+                                        style: "w-full flex-wrap items-center gap-2"
+                                        text "画质和音轨" { style: "text-xs text-muted-foreground" }
+                                        for choice in .store.hls_choices {
+                                            if choice.index == .store.hls_selected {
+                                                button {
+                                                    onclick: .ChooseHls(choice.index)
+                                                    style: "h-8 px-3 rounded-md bg-primary text-primary-foreground cursor-pointer"
+                                                    text choice.label { style: "text-xs" }
+                                                }
+                                            } else {
+                                                button {
+                                                    onclick: .ChooseHls(choice.index)
+                                                    style: "h-8 px-3 rounded-md border border-border bg-background hover:bg-accent cursor-pointer"
+                                                    text choice.label { style: "text-xs" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if .store.new_kind == "torrent" || .store.new_kind == "magnet" {
                                 text "种子下载会先读取清单；提交后在任务里选择要下载的文件，确认前不会传输任何载荷。" { style: "text-xs text-muted-foreground" }
                             }
                             // Optional whole-file checksum, for HTTP downloads only.
@@ -444,6 +485,9 @@ widget App {
 
                             // PLAN-008: what a torrent task is, and the seeding
                             // disclosure the plan requires before any transfer.
+                            if .store.sel_hls_summary != "" {
+                                text .store.sel_hls_summary { style: "text-xs text-muted-foreground" }
+                            }
                             if .store.sel_seed_note != "" {
                                 col {
                                     style: "w-full p-2.5 rounded-lg bg-primary/5 border border-primary/20 gap-1"
@@ -528,6 +572,11 @@ widget App {
         .PickChecksumAlgo(a) -> { store.PickChecksumAlgo(a) }
         .SubmitNew -> { store.SubmitNew() }
         .RunDetailAction(act) -> { store.RunAction(act) }
+        .PickImportKind(kind) -> { store.PickImportKind(kind) }
+        .EditMagnet(v) -> { store.EditMagnet(v) }
+        .EditTorrentPath(v) -> { store.EditTorrentPath(v) }
+        .PreviewHls -> { store.PreviewHls() }
+        .ChooseHls(index) -> { store.ChooseHls(index) }
         .TogglePick(index) -> { store.TogglePick(index) }
         .ConfirmPick -> { store.ConfirmPick() }
         .ClosePick -> { store.ClosePick() }

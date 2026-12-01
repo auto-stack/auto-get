@@ -24,6 +24,7 @@ struct Config {
     /// Test-only override; production keeps the service default.
     handoff_ttl_ms: Option<i64>,
     bt: BtLimits,
+    hls: Option<download_core::hls_service::Config>,
 }
 
 impl Config {
@@ -40,6 +41,7 @@ impl Config {
             limits: TransferLimits::default(),
             handoff_ttl_ms: None,
             bt: hosted_bt_limits(),
+            hls: hls_config(None, false),
         }
     }
 }
@@ -54,6 +56,8 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut limits = TransferLimits::default();
     let mut handoff_ttl_ms = None;
     let mut bt = BtLimits::default();
+    let mut hls_dir = None;
+    let mut hls_fixture_loopback = false;
 
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -126,6 +130,10 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                 let raw = args.next().ok_or("--bt-stop-timeout requires seconds")?;
                 bt.stop_timeout = raw.parse().map_err(|_| "invalid --bt-stop-timeout")?;
             }
+            "--hls-tools-dir" => {
+                hls_dir = Some(PathBuf::from(args.next().ok_or("--hls-tools-dir requires a path")?));
+            }
+            "--hls-fixture-loopback" => hls_fixture_loopback = true,
             "--handoff-ttl-ms" => {
                 let raw = args
                     .next()
@@ -146,7 +154,15 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
         limits,
         handoff_ttl_ms,
         bt,
+        hls: hls_config(hls_dir, hls_fixture_loopback),
     })
+}
+
+fn hls_config(directory: Option<PathBuf>, fixture_loopback: bool) -> Option<download_core::hls_service::Config> {
+    let directory = directory
+        .or_else(|| env::var_os("DOWNLOADS_HLS_TOOLS").filter(|path| !path.is_empty()).map(PathBuf::from))
+        .or_else(|| env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("engine").join("hls"))))?;
+    download_core::hls_service::Config::from_directory(&directory, fixture_loopback)
 }
 
 /// The hosted launcher points at the engine it shipped, when it did.
@@ -221,6 +237,7 @@ async fn main() -> ExitCode {
     }
     if let Some(inner) = Arc::get_mut(&mut service) {
         inner.set_bt_limits(cfg.bt.clone());
+        inner.set_hls_config(cfg.hls);
     }
 
     let listener = match TcpListener::bind(&cfg.bind).await {

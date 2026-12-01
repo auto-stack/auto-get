@@ -346,6 +346,34 @@ fn dc_submit_body(request_id str, url str, filename str, extra_json str) str {
     return svc_post("/api/submit", body)
 }
 
+fn dc_hls_post(endpoint str, fields str) str {
+    let gate = service_gate()
+    if gate != "" { return gate }
+    let cred = svc_cred()
+    if cred == "" { return err_json("missing_credential", "未配置下载中心凭据") }
+    let body = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\"" + fields + "}"
+    return svc_post(endpoint, body)
+}
+
+pub fn dc_hls_preview(url str) str {
+    return dc_hls_post("/api/hls/preview", ",\"url\":\"" + json_esc(url) + "\"")
+}
+
+pub fn dc_hls_confirm(request_id str, url str, filename str, revision str, selection int) str {
+    var name str = filename
+    if name == "" { name = "video-" + request_id + ".mp4" }
+    if str_find(name, "/") >= 0 || str_find(name, "\\") >= 0 || str_find(name, ":") >= 0 {
+        return err_json("invalid_request", "请输入 MP4 文件名")
+    }
+    let target = join_path(target_dir(), name)
+    let fields = ",\"request_id\":\"" + json_esc(request_id) + "\",\"url\":\"" + json_esc(url) + "\",\"target\":\"" + json_esc(target) + "\",\"revision\":\"" + json_esc(revision) + "\",\"selection\":" + ("" + selection)
+    return dc_hls_post("/api/hls/confirm", fields)
+}
+
+pub fn dc_hls_progress(task_id str) str {
+    return dc_hls_post("/api/hls/get", ",\"task_id\":\"" + json_esc(task_id) + "\"")
+}
+
 pub fn dc_action(task_id str, action str) str {
     let gate = service_gate()
     if gate != "" {
@@ -573,6 +601,9 @@ pub fn dc_open_dir(task_id str) str {
     let dry = Env.get("DOWNLOADS_OPEN_DIR_DRYRUN") == "1"
     if dry {
         return "{\"ok\":true,\"dry_run\":true,\"path\":\"" + json_esc(target) + "\"}"
+    }
+    if extract_json_str(raw, "source_type") == "hls" {
+        return svc_post("/api/hls/reveal", body)
     }
     var exe str = "explorer.exe"
     var sel str = "/select," + target

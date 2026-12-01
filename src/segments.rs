@@ -177,7 +177,7 @@ impl OriginBudget {
         }
     }
 
-    async fn acquire(&self, origin_key: &str) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
+    pub(crate) async fn acquire(&self, origin_key: &str) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
         let origin = {
             let mut origins = self.origins.lock().expect("origin budget lock");
             Arc::clone(
