@@ -98,6 +98,18 @@ AutoGet 继续管理任务 ID、授权目录、SQLite 记录、调度、状态�
 | AC-06 | review | 绑定代码、worker 和规范增量复审，重点复验输入、进程归属、持久化与发布。 |
 | AC-07 | merge | 核验分发材料与版本、合入已审规范、归档并清理。 |
 
+验收结果（2026-12-01，提交 `d1867ea`）：
+
+| ID | 结果 | 证据 |
+|---|---|---|
+| AC-01 | 通过 | `test_v01_torrent_and_magnet_admit_the_same_manifest_before_any_payload`（两种导入得同一清单、确认前保存目录为空、同导入重放同一任务、跨主体 403）；桌面 `test_v05_desktop_imports_selects_and_locates_a_torrent` 与 `..._magnet_...`。 |
+| AC-02 | 通过 | `test_v02_inadmissible_manifests_are_refused_before_any_write`（非法/冲突/歧义路径、piece 长度越界、越界选择均拒绝且零写入）；`test_v02_partial_selection_covers_shared_pieces_and_publishes_only_selected`（跨文件 piece、只发布选中文件）；单测 `a_boundary_piece_needs_its_neighbour_on_disk`、`a_tampered_selection_is_refused_even_when_its_piece_spans_an_absent_file`。 |
+| AC-03 | 通过 | `test_v03_pause_and_resume_keep_the_task_and_its_pieces`、`test_v03_cancel_*`、`test_v03_a_magnet_cancel_...`、`test_v03_pausing_a_resolving_magnet_...`、`test_v03_service_restart_requeues_and_finishes_the_same_task`；`test_v03_a_resolving_magnet_is_never_picked_up_by_the_scheduler`；做种停止由 `--seed-time=0` 与完成即关引擎保证。 |
+| AC-04 | 通过 | `test_v04_whole_multi_file_selection_publishes_every_admitted_byte`（逐文件 SHA-256）、`test_v04_existing_destination_is_never_overwritten`、`test_v04_multi_file_destination_keeps_foreign_content`、`test_v04_interrupted_multi_file_publish_is_settled_by_its_plan`（崩溃重启后要么全对要么全无）、`test_v04_a_publish_failure_keeps_the_verified_stage_for_retry`。 |
+| AC-05 | 通过 | `test_bittorrent_desktop.py` 3/3 走真实 VM 前门（按路径导入、清单选择、完成后定位、magnet 先取元数据）；回归 `test_service` 24/24、`test_cli` 12/12、`test_hosting` 6/6（含旧库与发布件回执）、`test_dual_track` 7/7（HTTP 分片与 FeaturePack 入口未变）。 |
+| AC-06 | 通过 | 一次独立只读复审 + 一轮逐项人工核验；F1–F14 全部处置（见 §9），每条有对应回归用例；修复后重跑全部套件。 |
+| AC-07 | 通过 | 规范 SD-01（downloads-service v0.6 §5.1）与 SD-02（下载中心 v0.5）已合入；`pack --bt-engine` 产物 30 件经独立 `verify` 通过，引擎摘要 `be2099c2…`；计划归档至 `docs/plans/archived/`，路线图与 README 已更新；本仓工作树干净、无残留进程。 |
+
 ## 8. 执行步骤
 
 有原生 TODO 工具时，实施前登记这些任务。T-01 是当前首项，输出可复跑探针和明确的 Windows 交付边界。
