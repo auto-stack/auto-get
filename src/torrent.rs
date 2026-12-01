@@ -614,22 +614,21 @@ pub struct VerifyReport {
     pub bytes: u64,
     /// Pieces proven by re-hashing their staged bytes.
     pub hashed_pieces: usize,
-    /// Pieces accepted from the engine bitfield because a neighbour was absent.
-    pub bitfield_pieces: usize,
 }
 
 /// Prove the selected payload from the staged files.
 ///
 /// Every piece overlapping an admitted selected file is rebuilt in payload
-/// order and compared to the manifest hash. When a boundary piece reaches into
-/// an unselected file the engine did not materialise, that piece is accepted
-/// only if the engine's bitfield marks it complete (its own piece check is the
-/// remaining evidence), and the fallback is counted so callers report it.
+/// order from the staged bytes and compared to the manifest hash. A piece that
+/// also spans an unselected file can only be hashed when that neighbour is
+/// still on disk; if it is not, verification fails rather than accepting the
+/// engine's bitfield as a substitute — the engine's check happened before the
+/// staged files could change, so it is not evidence about the bytes that will
+/// be published.
 pub fn verify_selected(
     meta: &TorrentMeta,
     root: &Path,
     selected: &[usize],
-    completed: Option<&[bool]>,
 ) -> Result<VerifyReport, VerifyError> {
     let offsets = file_offsets(meta);
     for index in selected {
@@ -649,41 +648,25 @@ pub fn verify_selected(
         VerifyError::Io(error.message().to_owned())
     })?;
     let mut hashed = 0usize;
-    let mut from_bitfield = 0usize;
     let mut bytes = 0u64;
     for piece in pieces {
         let start = piece as u64 * meta.piece_length;
         let end = (start + meta.piece_length).min(meta.total_length);
-        match rebuild_piece(meta, &offsets, root, start, end) {
-            Ok(data) => {
-                let mut hasher = Sha1::new();
-                hasher.update(&data);
-                let digest = hasher.finalize();
-                if digest.as_slice() != meta.pieces[piece] {
-                    return Err(VerifyError::HashMismatch(start));
-                }
-                hashed += 1;
-                bytes += data.len() as u64;
-            }
-            Err(VerifyError::NeighbourUnavailable(_)) => {
-                let proven = completed
-                    .and_then(|bits| bits.get(piece).copied())
-                    .unwrap_or(false);
-                if !proven {
-                    return Err(VerifyError::HashMismatch(start));
-                }
-                from_bitfield += 1;
-                // Count only the part of this piece inside the selection.
-                let (lo, hi) = selection_overlap(meta, &offsets, selected, start, end);
-                bytes += hi.saturating_sub(lo);
-            }
-            Err(other) => return Err(other),
+        let data = rebuild_piece(meta, &offsets, root, start, end)?;
+        let mut hasher = Sha1::new();
+        hasher.update(&data);
+        if hasher.finalize().as_slice() != meta.pieces[piece] {
+            return Err(VerifyError::HashMismatch(start));
         }
+        hashed += 1;
+        // Count only the selected bytes; a boundary piece also carries
+        // neighbour bytes that this task does not publish.
+        let (lo, hi) = selection_overlap(meta, &offsets, selected, start, end);
+        bytes += hi.saturating_sub(lo);
     }
     Ok(VerifyReport {
         bytes,
         hashed_pieces: hashed,
-        bitfield_pieces: from_bitfield,
     })
 }
 
@@ -765,9 +748,25 @@ pub fn destination_for(meta: &TorrentMeta, parent: &Path) -> PathBuf {
     }
 }
 
+/// Test-only raw torrent builder, shared with sibling module tests.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    pub fn torrent_bytes(files: &[(&str, &[u8])], piece_length: u64, name: &str) -> Vec<u8> {
+        super::tests::torrent_public(files, piece_length, name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn torrent_public(
+        files: &[(&str, &[u8])],
+        piece_length: u64,
+        name: &str,
+    ) -> Vec<u8> {
+        torrent(files, piece_length, name).0
+    }
 
     fn encode(value: &BValue) -> Vec<u8> {
         fn walk(value: &BValue, out: &mut Vec<u8>) {
@@ -987,9 +986,9 @@ mod tests {
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(&target, data).unwrap();
         }
-        let report = verify_selected(&meta, dir.path(), &[2], None).unwrap();
+        let report = verify_selected(&meta, dir.path(), &[2]).unwrap();
         assert_eq!(report.hashed_pieces, 1);
-        assert_eq!(report.bytes, 150);
+        assert_eq!(report.bytes, 40);
 
         // Corrupt one byte inside the selected file: the piece must fail.
         let path = dir.path().join("one/b.bin");
@@ -997,13 +996,13 @@ mod tests {
         data[0] ^= 0xff;
         std::fs::write(&path, data).unwrap();
         assert!(matches!(
-            verify_selected(&meta, dir.path(), &[2], None),
+            verify_selected(&meta, dir.path(), &[2]),
             Err(VerifyError::HashMismatch(_))
         ));
     }
 
     #[test]
-    fn verify_falls_back_to_the_engine_bitfield_for_absent_neighbours() {
+    fn a_boundary_piece_needs_its_neighbour_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         // a.bin is 20000 B so the second 16 KiB piece also holds b.bin.
         let files = [
@@ -1016,15 +1015,17 @@ mod tests {
             .collect();
         let (raw, _) = torrent(&refs, 16 * 1024, "sample");
         let meta = parse_torrent(&raw).unwrap();
-        // Only b.bin is staged, so its boundary piece cannot be rebuilt.
+        // Only b.bin is staged: its boundary piece cannot be rebuilt, so the
+        // selection is refused instead of accepted on the engine's word.
         std::fs::write(dir.path().join("b.bin"), &files[1].1).unwrap();
         assert!(matches!(
-            verify_selected(&meta, dir.path(), &[2], None),
-            Err(VerifyError::HashMismatch(_))
+            verify_selected(&meta, dir.path(), &[2]),
+            Err(VerifyError::NeighbourUnavailable(_))
         ));
-        let report =
-            verify_selected(&meta, dir.path(), &[2], Some(&[true, true])).unwrap();
-        assert_eq!(report.bitfield_pieces, 1);
+        // With both files present the same piece verifies normally.
+        std::fs::write(dir.path().join("a.bin"), &files[0].1).unwrap();
+        let report = verify_selected(&meta, dir.path(), &[2]).unwrap();
+        assert_eq!(report.hashed_pieces, 1);
         assert_eq!(report.bytes, 1_000);
     }
 }

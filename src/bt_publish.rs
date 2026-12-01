@@ -62,11 +62,11 @@ impl BtPublishPlan {
 }
 
 /// A staged payload that verified and is ready to link.
+#[derive(Debug)]
 pub struct VerifiedStage {
     pub plan: BtPublishPlan,
     pub bytes: u64,
     pub hashed_pieces: usize,
-    pub bitfield_pieces: usize,
 }
 
 #[derive(Debug)]
@@ -146,7 +146,6 @@ pub fn verify_and_plan(
     meta: &TorrentMeta,
     engine_dir: &Path,
     selected: &[usize],
-    bitfield: Option<&[bool]>,
     destination: &Path,
 ) -> Result<VerifiedStage, BtPublishError> {
     let source_root = if meta.single {
@@ -154,8 +153,7 @@ pub fn verify_and_plan(
     } else {
         engine_dir.join(&meta.name)
     };
-    let report = verify_selected(meta, &source_root, selected, bitfield)
-        .map_err(BtPublishError::Verify)?;
+    let report = verify_selected(meta, &source_root, selected).map_err(BtPublishError::Verify)?;
 
     let mut entries = Vec::new();
     let mut bytes = 0u64;
@@ -185,7 +183,6 @@ pub fn verify_and_plan(
         },
         bytes,
         hashed_pieces: report.hashed_pieces,
-        bitfield_pieces: report.bitfield_pieces,
     })
 }
 
@@ -353,7 +350,6 @@ mod tests {
             plan: plan.clone(),
             bytes: 3,
             hashed_pieces: 1,
-            bitfield_pieces: 0,
         };
         let recorded = std::cell::Cell::new(false);
         let total = publish_verified(&stage, |_| {
@@ -372,7 +368,6 @@ mod tests {
             plan: plan.clone(),
             bytes: 3,
             hashed_pieces: 1,
-            bitfield_pieces: 0,
         };
         match publish_verified(&again, |_| Ok(())) {
             Err(BtPublishError::DestinationExists(_)) => {}
@@ -397,7 +392,6 @@ mod tests {
             plan: plan.clone(),
             bytes: 5,
             hashed_pieces: 1,
-            bitfield_pieces: 0,
         };
         assert_eq!(publish_verified(&stage, |_| Ok(())).unwrap(), 5);
         assert_eq!(fs::read(dir.path().join("sample/one/a.bin")).unwrap(), b"abc");
@@ -424,7 +418,6 @@ mod tests {
             plan: plan.clone(),
             bytes: 5,
             hashed_pieces: 1,
-            bitfield_pieces: 0,
         };
         match publish_verified(&stage, |_| Ok(())) {
             Err(BtPublishError::TargetTaken(_)) => {}
@@ -433,6 +426,32 @@ mod tests {
         // Nothing else was left behind, and the foreign file is intact.
         assert!(!dir.path().join("sample/one/a.bin").exists());
         assert_eq!(fs::read(dir.path().join("sample/two/b.bin")).unwrap(), b"ZZ");
+    }
+
+    #[test]
+    fn a_tampered_selection_is_refused_even_when_its_piece_spans_an_absent_file() {
+        // A boundary piece spans an unselected neighbour. With the neighbour
+        // missing the engine cannot be asked to confirm anything, so the
+        // service must refuse rather than trust its earlier bitfield.
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("a.bin".to_owned(), vec![1u8; 20_000]),
+            ("b.bin".to_owned(), vec![2u8; 1_000]),
+        ];
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(path, data)| (path.as_str(), data.as_slice()))
+            .collect();
+        let raw = crate::torrent::tests_support::torrent_bytes(&refs, 16 * 1024, "sample");
+        let meta = crate::torrent::parse_torrent(&raw).unwrap();
+        // Stage only the selected file, and corrupt one of its bytes.
+        let mut data = files[1].1.clone();
+        data[10] ^= 0xFF;
+        std::fs::write(dir.path().join("b.bin"), &data).unwrap();
+        match verify_and_plan(&meta, dir.path(), &[2], dir.path()) {
+            Err(BtPublishError::Verify(_)) => {}
+            other => panic!("tampered selection must not verify: {other:?}"),
+        }
     }
 
     #[test]
@@ -445,7 +464,6 @@ mod tests {
             plan: plan.clone(),
             bytes: 3,
             hashed_pieces: 1,
-            bitfield_pieces: 0,
         };
         assert!(matches!(
             publish_verified(&stage, |_| Err(("internal", "no store".to_owned()))),

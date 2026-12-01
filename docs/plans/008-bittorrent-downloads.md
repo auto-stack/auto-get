@@ -132,7 +132,7 @@ AutoGet 继续管理任务 ID、授权目录、SQLite 记录、调度、状态�
 
 - 2026-12-01 · stage new · PLAN-008 r1 · outcome pass · 已检查当前服务、旧库和发布模块、GET-007 联合验收状态、官方引擎文档。next work T-01。验证方案待执行。
 - 2026-12-01 · stage work · PLAN-008 r1 · outcome pass · worktree `D:/autostack/auto-get`（独立 clone，`main`，遵循 AutoOS AGENTS §2.1）· base_commit `794b345` · code_commit 见本次提交 · dependency_revisions: auto-lang `9ff9c8078`（只读）· task_ids T-01–T-06 · evidence: §8 各任务行、§6 测试表、`D:/autostack/plan-artifacts/plan-008/t01/`（引擎 zip/可执行摘要、`fixture/` 七个探针脚本与其 sha256、`trace.log`）· blockers: 无 · next_responsible_role: review。
-  - 修复记录（本轮发现并修正的缺陷）：① 多文件发布目标误用保存根（首版把 `managed_target` 当文件）→ 改为 `destination_in(dir, meta)` 并新增 `set_torrent_target` 供 magnet 取得清单后改写；② 取消/等待选择遗留 `.auto-get-<id>` 暂存 → 三条取消路径与 `run_task` 收尾都回收任务自有暂存、清单与计划；③ 导入在用户保存目录写清单 → 清单移入服务数据目录 `meta/<task_id>.torrent`，确认前保存目录零写入；④ 引擎 `aria2.shutdown` 耗时约 4 s 使 pause 用例达 13 s → 300 ms 宽限后强制结束；⑤ 多文件子路径已被占用时未整体拒绝 → 发布前预检并回滚。
+  - 修复记录（本轮发现并修正的缺陷）：① 多文件发布目标误用保存根（首版把 `managed_target` 当文件）→ 改为 `destination_in(dir, meta)` 并新增 `set_torrent_target` 供 magnet 取得清单后改写；② 取消/等待选择遗留 `.auto-get-<id>` 暂存 → 三条取消路径与 `run_task` 收尾都回收任务自有暂存、清单与计划；③ 导入在用户保存目录写清单 → 清单移入服务数据目录 `meta/<task_id>.torrent`，确认前保存目录零写入；④ 引擎 `aria2.shutdown` 耗时约 4 s 使 pause 用例达 13 s → 300 ms 宽限后强制结束；⑤ 多文件子路径已被占用时未整体拒绝 → 发布前预检并回滚；⑥ 共享 piece 的未选中邻居不在暂存时曾以引擎 bitfield 作为证据（可能发布被篡改的选中字节）→ 改为 fail-closed，并以 `src/bt_publish.rs` 的篡改反例固化（`a_tampered_selection_is_refused_even_when_its_piece_spans_an_absent_file`）。
   - 未被本轮覆盖（交由 review/merge 与后续计划）：做种设置（路线图单独立项）、BT v2/hybrid、HLS/DASH、CLI 与其他 App 的 BT 入口；发布件尚未携带引擎分发材料（T-08/AC-07 复核项）。
 
 ## 10. 待澄清事项

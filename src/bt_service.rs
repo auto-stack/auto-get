@@ -696,13 +696,7 @@ impl DownloadService {
                 task.version = next.version;
             }
         }
-        let staged = match bt_publish::verify_and_plan(
-            meta,
-            engine_dir,
-            selected,
-            status.bitfield.as_deref(),
-            destination,
-        ) {
+        let staged = match bt_publish::verify_and_plan(meta, engine_dir, selected, destination) {
             Ok(staged) => staged,
             Err(error) => {
                 bt_publish::remove_staging(&bt_publish::dir_root(destination, &task.task_id));
