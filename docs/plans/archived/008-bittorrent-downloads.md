@@ -142,7 +142,7 @@ AutoGet 继续管理任务 ID、授权目录、SQLite 记录、调度、状态�
     - F14（失败任务的暂存永久滞留）→ BitTorrent 失败任务现在可取消（HTTP 语义不变），取消即回收；`retry` 仍保留可复用暂存。
     - 自查追加（第二轮复审期间发现）：`resolving` 的 magnet 被暂停时原先会等待一个并不存在的 worker 而挂起 → 暂停分支改为直接置 `paused`；`resume` 一个无清单的 BitTorrent 任务会把它排入可调度队列并被当作普通任务启动 → 改为重新进入 `resolving` 并重启元数据获取；`fetch_magnet_metadata` 每次等待后重读任务，暂停/取消即停止。回归 `test_v03_pausing_a_resolving_magnet_returns_at_once_and_keeps_its_state`。终态 BitTorrent 任务在恢复时也清空 `bt_publish_plan`，避免陈旧计划残留。
     - 未采纳：F15（代理按用户给的路径读取 ≤1 MiB 文件）是既定设计（服务不打开客户端路径），且只有能解析为 torrent 的字节才会回显，风险已记录在案。
-  - 复审后的完整回归：`cargo test --lib` 40/40；`test_bittorrent` 17/17（77.9 s，单例 1.3–8.6 s）；`test_bittorrent_desktop` 3/3（15.7 s）；`test_service` 24/24；`test_cli` 12/12；`test_hosting` 6/6；`test_dual_track` 7/7（19.8 s）；无残留 `aria2c`/`downloads-service` 进程。
+  - 复审后的完整回归：`cargo test --lib` 40/40；`test_bittorrent` 17/17（整套 71–78 s；逐例复测 1.3–8.5 s，最长 `test_v03_pausing_a_resolving_magnet_returns_at_once_and_keeps_its_state` 8.5 s，全部 ≤10 s）；`test_bittorrent_desktop` 3/3（15.7 s）；`test_service` 24/24；`test_cli` 12/12；`test_hosting` 6/6；`test_dual_track` 7/7（19.8 s）；无残留 `aria2c`/`downloads-service` 进程。
   - 发布材料（AC-07 前置）：`scripts/release.py` 支持 `--bt-engine/--bt-engine-extra`，把 `aria2c.exe` 与 `COPYING` 打入 `engine/`、逐文件哈希并写入 `torrent_engine` 回执；`verify` 校验材料存在且都在哈希清单内，并以托管模式带 `DOWNLOADS_BT_ENGINE` 拉起、核对 health 真的声明 `bittorrent`。实测生成 `auto-get-0.1.0+a0925c2`（30 件）并通过独立 `verify`，引擎摘要 `be2099c2…` 与 T-01 直采一致。宿主 launcher 需按 `hosted_env.bt_engine` 投递该路径（属 T-08/组合树的落地项）。
 - [x] T-08 合入规范并归档
   - owner_stage: merge。依赖 T-07。核对组合发布件和分发材料，合入已审规范，更新路线图并归档，交 AC-07。

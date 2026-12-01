@@ -533,10 +533,13 @@ class BtCase(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5, "pause waited on a phantom worker")
         self.assertEqual(st, 200, paused)
         self.assertEqual(paused["task"]["state"], "paused")
-        # The late metadata must not move it out of paused.
-        time.sleep(3)
-        st, current = self.get_task(port, task_id)
-        self.assertEqual(current["task"]["state"], "paused", current)
+        # The late metadata must not move it out of paused. Metadata for this
+        # fixture resolves in a few seconds; sample across that window.
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            st, current = self.get_task(port, task_id)
+            self.assertEqual(current["task"]["state"], "paused", current)
+            time.sleep(0.2)
         self.assertEqual(list(self.out.iterdir()), [])
         # Resuming a task with no manifest re-runs its metadata fetch rather
         # than handing it to the scheduler, and it still reaches selection.
