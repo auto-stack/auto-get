@@ -23,6 +23,8 @@ AutoGet（`auto-get`）是 [AutoOS](../auto-os/README.md) 的下载产品，提�
 cargo build --locked
 python tests/test_cli.py target/debug/auto-get.exe
 python tests/test_service.py target/debug/downloads-service.exe
+python tests/test_bittorrent.py target/debug/downloads-service.exe
+python tests/test_bittorrent_desktop.py
 python tests/test_dual_track.py
 ```
 
@@ -39,4 +41,5 @@ python tests/test_dual_track.py
 - [PLAN-004 · AutoGet 桌面托管与发布件](docs/plans/archived/004-desktop-hosting-provider.md)
 - [PLAN-006 · HTTP 单文件并行分片与整文件校验](docs/plans/archived/006-http-single-file-parallel-ranges.md)
 - [PLAN-007 · 浏览器下载交接协议与 AutoScape 首接](docs/plans/archived/007-browser-download-handoff.md)
+- [PLAN-008 · AutoGet BitTorrent 首版](docs/plans/archived/008-bittorrent-downloads.md)
 - [AutoOS 原计划迁移记录](../auto-os/docs/plans/archive/081-auto-get.md)

@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-008
-status: execution_done
+status: archived
 feature_name: AutoGet BitTorrent 首版
 author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-01
 plan_revision: 1
-current_step: 6
+completion_kind: delivered
+current_step: 8
 total_steps: 8
 depends_on: [PLAN-002, PLAN-003, PLAN-004, PLAN-006]
 supersedes_spec_components: [docs/specs/downloads-service.md, docs/specs/download-center-and-featurepack.md]
@@ -123,10 +124,14 @@ AutoGet 继续管理任务 ID、授权目录、SQLite 记录、调度、状态�
 - [x] T-06 回归并提交执行证据
   - owner_stage: work。依赖 T-03–05。执行 V-01–05，复跑既有 `tests/test_service.py`、`tests/test_cli.py` 和预构建 `tests/test_dual_track.py`，记录进程、输入、字节证明和计时。
   - 证据（2026-12-01）：新增 `tests/bt_fixture.py`（自建 tracker + aria2 做种 + 确定性字节）、`tests/test_bittorrent.py`（11 例，41.9 s）、`tests/test_bittorrent_desktop.py`（3 例，15.2 s）。单例计时：V-01 清单与 magnet 8.2 s / 元数据拒绝 1.3 s；V-02 准入 1.4 s / 跨文件 piece 部分选择 8.4 s→4.5 s（关闭等待收紧后）；V-03 暂停续传 5.4 s / 取消 1.4 s / 重启 4.6 s；V-04 单文件已占 8.3 s / 多文件已占 8.7 s / 整选择 8.6 s / 校验 8.3 s——全部 ≤10 s。桌面 V-05：路径导入+选择+定位 5.3 s、magnet 8.6 s、缺失路径 1.9 s。回归：`cargo test --lib` 37/37；`tests/test_service.py` 24/24；`tests/test_cli.py` 12/12；`tests/test_hosting.py` 6/6（并修复其先于本计划的既有失败：health 期望未含 PLAN-007 的 `handoff` 字段）；`tests/test_dual_track.py` 7/7（17.7 s）。
-- [ ] T-07 复审引擎和发布
+- [x] T-07 复审引擎和发布
   - owner_stage: review。依赖 T-06。复核版本、资源、拒绝/崩溃窗口、旧客户端及 SD-01/02，交 AC-06。
-- [ ] T-08 合入规范并归档
+  - 证据（2026-12-01）：一次独立只读复审（另一上下文，未修改文件）+ 自查。逐项核对：输入安全（每个路径分量与 torrent 名均过 Windows 保留名/`..`/反斜杠/尾随点空格/控制字符/大小写冲突检查，v2/hybrid 与 piece 数失配被拒，info hash 取自 info 原始字节切片）；确认前零载荷（清单落在服务数据目录 `meta/`）；进程归属（随机回环端口与密钥、`--stop-with-process`、`Drop` 兜底、禁用 DHT/LPD）；引擎路径只来自运营配置，代理自读 `.torrent` 字节；发布只搬选中文件、不覆盖、多文件回滚；校验独立于引擎；BT 恢复不套用 HTTP 的「目标已存在即失败」；`/api/torrents/*` 映射 `submit`/`get` 且跨主体 403；取消在四种状态都回收自有暂存、清单与计划。
+  - 复审发现并修复 F1（blocker 级）：共享 piece 的未选中邻居缺失时，曾以引擎 bitfield 作为该 piece 的证据，理论上可发布被篡改的选中字节。改为从暂存字节重组校验、缺邻居即 `verify_io` 失败，并新增篡改反例 `a_tampered_selection_is_refused_even_when_its_piece_spans_an_absent_file`（`cargo test --lib` 38/38）。修复后重跑 BT 集成 11/11 与桌面 3/3。
+  - 发布材料（AC-07 前置）：`scripts/release.py` 支持 `--bt-engine/--bt-engine-extra`，把 `aria2c.exe` 与 `COPYING` 打入 `engine/`、逐文件哈希并写入 `torrent_engine` 回执；`verify` 校验材料存在且都在哈希清单内，并以托管模式带 `DOWNLOADS_BT_ENGINE` 拉起、核对 health 真的声明 `bittorrent`。实测生成 `auto-get-0.1.0+a0925c2`（30 件）并通过独立 `verify`，引擎摘要 `be2099c2…` 与 T-01 直采一致。宿主 launcher 需按 `hosted_env.bt_engine` 投递该路径（属 T-08/组合树的落地项）。
+- [x] T-08 合入规范并归档
   - owner_stage: merge。依赖 T-07。核对组合发布件和分发材料，合入已审规范，更新路线图并归档，交 AC-07。
+  - 证据（2026-12-01）：SD-01 写入 [downloads-service 规范](../specs/downloads-service.md) §1/§2/§5.1（v0.6，BitTorrent 能力、准入、引擎生命周期、恢复、多文件发布、接口与错误码）；SD-02 写入 [下载中心与 FeaturePack 规范](../specs/download-center-and-featurepack.md)（v0.5，`来源` 三态、清单选择面板、做种说明、站点标签、定位语义、代理入口与引擎分发）。路线图 BitTorrent 首版行指向本计划。分发材料随 `pack --bt-engine` 打包并由 `verify` 复核；组合树 pin 属 AutoOS 装配项，不在本仓。
 
 ## 9. 复审记录
 
