@@ -40,6 +40,8 @@ impl InstanceLock {
 pub enum TaskState {
     Queued,
     Resolving,
+    /// BitTorrent only: metadata is known and the user must confirm a selection.
+    AwaitingSelection,
     Running,
     Verifying,
     Completed,
@@ -53,6 +55,7 @@ impl TaskState {
         match self {
             Self::Queued => "queued",
             Self::Resolving => "resolving",
+            Self::AwaitingSelection => "awaiting_selection",
             Self::Running => "running",
             Self::Verifying => "verifying",
             Self::Completed => "completed",
@@ -66,6 +69,7 @@ impl TaskState {
         match value {
             "queued" => Some(Self::Queued),
             "resolving" => Some(Self::Resolving),
+            "awaiting_selection" => Some(Self::AwaitingSelection),
             "running" => Some(Self::Running),
             "verifying" => Some(Self::Verifying),
             "completed" => Some(Self::Completed),
@@ -107,6 +111,18 @@ pub struct TaskRecord {
     /// The expected whole-file checksum, when the submit supplied one.
     pub checksum: Option<ExpectedChecksum>,
     pub transfer_gen: i64,
+    /// BitTorrent: the v1 info hash of the imported manifest.
+    pub torrent_info_hash: Option<String>,
+    /// BitTorrent: the confirmed 1-based file selection.
+    pub torrent_selected: Option<Vec<usize>>,
+    /// BitTorrent: torrent name (single file name or multi-file directory name).
+    pub torrent_name: Option<String>,
+    /// BitTorrent: verified torrent bytes live in this task's own staging.
+    #[serde(skip_serializing)]
+    pub torrent_meta_path: Option<String>,
+    /// BitTorrent: the recorded publication plan, while a publish is in flight.
+    #[serde(skip_serializing)]
+    pub bt_publish_plan: Option<String>,
     /// Publishes of this task must leave evidence before they count as complete.
     #[serde(skip_serializing)]
     pub evidence: bool,
@@ -137,7 +153,8 @@ impl SegmentRecord {
 const TASK_COLUMNS: &str = "seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,
         source_type, source_ref, origin_key, managed_target, state, bytes_written,
         total_bytes, etag, part_path, version, error_code, error_message, created_at, updated_at,
-        checksum_algo, checksum_value, transfer_gen, evidence, publish_part, publish_total, publish_identity";
+        checksum_algo, checksum_value, transfer_gen, evidence, publish_part, publish_total, publish_identity,
+        torrent_info_hash, torrent_selected, torrent_name, torrent_meta_path, bt_publish_plan";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReceiptRecord {
@@ -203,6 +220,17 @@ pub struct NewTaskInput {
     pub origin_key: String,
     pub managed_target: String,
     pub checksum: Option<ExpectedChecksum>,
+    /// BitTorrent imports carry the manifest identity at creation time.
+    pub torrent: Option<TorrentTaskInput>,
+}
+
+/// What a BitTorrent task knows when it is first created.
+#[derive(Debug, Clone)]
+pub struct TorrentTaskInput {
+    pub info_hash: String,
+    pub name: String,
+    pub selected: Option<Vec<usize>>,
+    pub meta_path: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -227,14 +255,28 @@ pub struct SourceAppSummary {
 
 pub struct TaskStore {
     conn: Connection,
+    data_dir: PathBuf,
 }
 
 impl TaskRecord {
     /// The stored staging path, only when it is one this task may own.
     pub fn owned_staging(&self) -> Option<PathBuf> {
         let path = self.part_path.as_deref().map(Path::new)?;
-        crate::segments::is_owned_staging(&self.task_id, Path::new(&self.managed_target), path)
-            .then(|| path.to_path_buf())
+        let destination = Path::new(&self.managed_target);
+        (crate::segments::is_owned_staging(&self.task_id, destination, path)
+            || crate::bt_publish::is_owned_bt_staging(&self.task_id, destination, path))
+        .then(|| path.to_path_buf())
+    }
+
+    /// The task's BitTorrent staging root, when it is the one this task may own.
+    pub fn owned_torrent_staging(&self) -> Option<PathBuf> {
+        if self.source_type != "bittorrent" {
+            return None;
+        }
+        Some(crate::bt_publish::dir_root(
+            Path::new(&self.managed_target),
+            &self.task_id,
+        ))
     }
 }
 
@@ -324,6 +366,11 @@ impl TaskStore {
             ("publish_part", "TEXT"),
             ("publish_total", "INTEGER"),
             ("publish_identity", "TEXT"),
+            ("torrent_info_hash", "TEXT"),
+            ("torrent_selected", "TEXT"),
+            ("torrent_name", "TEXT"),
+            ("torrent_meta_path", "TEXT"),
+            ("bt_publish_plan", "TEXT"),
         ] {
             if !present.iter().any(|name| name == column) {
                 conn.execute_batch(&format!(
@@ -331,7 +378,19 @@ impl TaskStore {
                 ))?;
             }
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            data_dir: db_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(".")),
+        })
+    }
+
+    /// The directory the database was opened from.
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
     }
 
     fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
@@ -366,6 +425,13 @@ impl TaskStore {
                 None => None,
             },
             transfer_gen: row.get(22)?,
+            torrent_info_hash: row.get(27)?,
+            torrent_selected: row
+                .get::<_, Option<String>>(28)?
+                .map(|raw| raw.split(',').filter_map(|v| v.parse::<usize>().ok()).collect()),
+            torrent_name: row.get(29)?,
+            torrent_meta_path: row.get(30)?,
+            bt_publish_plan: row.get(31)?,
             evidence: row.get::<_, i64>(23)? != 0,
             publish_intent: match (
                 row.get::<_, Option<String>>(24)?,
@@ -424,8 +490,9 @@ impl TaskStore {
                 task_id, owner_principal, source_app_id, request_id, request_fingerprint,
                 source_type, source_ref, origin_key, managed_target, state,
                 bytes_written, total_bytes, etag, part_path, version, error_code, error_message,
-                created_at, updated_at, checksum_algo, checksum_value, evidence
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', 0, NULL, NULL, NULL, 1, NULL, NULL, ?10, ?10, ?11, ?12, 1)",
+                created_at, updated_at, checksum_algo, checksum_value, evidence,
+                torrent_info_hash, torrent_name, torrent_selected, torrent_meta_path
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', 0, NULL, NULL, NULL, 1, NULL, NULL, ?10, ?10, ?11, ?12, 1, ?13, ?14, ?15, ?16)",
             params![
                 task_id,
                 input.owner_principal,
@@ -439,6 +506,12 @@ impl TaskStore {
                 now,
                 input.checksum.as_ref().map(|c| c.algorithm.as_str()),
                 input.checksum.as_ref().map(|c| c.value.as_str()),
+                input.torrent.as_ref().map(|torrent| torrent.info_hash.as_str()),
+                input.torrent.as_ref().map(|torrent| torrent.name.as_str()),
+                input.torrent.as_ref().and_then(|torrent| torrent.selected.as_ref()).map(
+                    |selected| selected.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
+                ),
+                input.torrent.as_ref().and_then(|torrent| torrent.meta_path.as_deref()),
             ],
         )?;
         let receipt_id = random_id("rcp_");
@@ -669,7 +742,8 @@ impl TaskStore {
                  updated_at = ?9,
                  publish_part = NULL,
                  publish_total = NULL,
-                 publish_identity = NULL
+                 publish_identity = NULL,
+                 bt_publish_plan = NULL
              WHERE task_id = ?10 AND version = ?11",
             params![
                 new_state.as_str(),
@@ -914,6 +988,184 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Record the user's confirmed BitTorrent selection and move the task into
+    /// the queue. Only a task still awaiting selection may be confirmed.
+    pub fn confirm_torrent_selection(
+        &mut self,
+        task_id: &str,
+        version: i64,
+        selected: &[usize],
+        meta_path: &str,
+    ) -> Result<TaskRecord, StoreError> {
+        let joined = selected
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let now = now_unix_ms();
+        let next_version = version + 1;
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE tasks
+             SET torrent_selected = ?1,
+                 torrent_meta_path = ?2,
+                 state = 'queued',
+                 version = ?3,
+                 updated_at = ?4
+             WHERE task_id = ?5 AND version = ?6 AND state = 'awaiting_selection'",
+            params![joined, meta_path, next_version, now, task_id, version],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::StaleVersion);
+        }
+        let (owner, target): (String, String) = tx.query_row(
+            "SELECT owner_principal, managed_target FROM tasks WHERE task_id = ?1",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let receipt_id = random_id("rcp_");
+        tx.execute(
+            "INSERT INTO receipts (
+                receipt_id, task_id, owner_principal, action, state,
+                bytes_written, total_bytes, managed_target, error_code, version, created_at
+            ) VALUES (?1, ?2, ?3, 'select', 'queued', 0, NULL, ?4, NULL, ?5, ?6)",
+            params![receipt_id, task_id, owner, target, next_version, now],
+        )?;
+        tx.commit()?;
+        self.get_task_internal(task_id)?.ok_or(StoreError::NotFound)
+    }
+
+    /// Set the final target of a BitTorrent task once its manifest is known.
+    ///
+    /// A magnet task is created before the torrent name exists; publication,
+    /// restart recovery and the folder-open entry all read this column, so it
+    /// must be the real destination before the task may run.
+    pub fn set_torrent_target(&self, task_id: &str, managed_target: &str) -> Result<(), StoreError> {
+        let affected = self.conn.execute(
+            "UPDATE tasks SET managed_target = ?1
+             WHERE task_id = ?2 AND source_type = 'bittorrent'",
+            params![managed_target, task_id],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Park a task in `awaiting_selection` with the manifest identity recorded.
+    pub fn await_torrent_selection(
+        &mut self,
+        task_id: &str,
+        version: i64,
+        info_hash: &str,
+        name: &str,
+        meta_path: &str,
+        total_bytes: u64,
+    ) -> Result<TaskRecord, StoreError> {
+        let now = now_unix_ms();
+        let next_version = version + 1;
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE tasks
+             SET state = 'awaiting_selection',
+                 torrent_info_hash = ?1,
+                 torrent_name = ?2,
+                 torrent_meta_path = ?3,
+                 total_bytes = ?4,
+                 version = ?5,
+                 updated_at = ?6
+             WHERE task_id = ?7 AND version = ?8 AND state IN ('queued', 'resolving')",
+            params![
+                info_hash,
+                name,
+                meta_path,
+                total_bytes as i64,
+                next_version,
+                now,
+                task_id,
+                version
+            ],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::StaleVersion);
+        }
+        let (owner, target): (String, String) = tx.query_row(
+            "SELECT owner_principal, managed_target FROM tasks WHERE task_id = ?1",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let receipt_id = random_id("rcp_");
+        tx.execute(
+            "INSERT INTO receipts (
+                receipt_id, task_id, owner_principal, action, state,
+                bytes_written, total_bytes, managed_target, error_code, version, created_at
+            ) VALUES (?1, ?2, ?3, 'metadata', 'awaiting_selection', 0, ?4, ?5, NULL, ?6, ?7)",
+            params![receipt_id, task_id, owner, total_bytes as i64, target, next_version, now],
+        )?;
+        tx.commit()?;
+        self.get_task_internal(task_id)?.ok_or(StoreError::NotFound)
+    }
+
+    /// Look up a task by its idempotency key, for an import replay.
+    pub fn find_by_request(
+        &self,
+        owner_principal: &str,
+        request_id: &str,
+    ) -> Result<Option<TaskRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks
+                     WHERE owner_principal = ?1 AND request_id = ?2"
+                ),
+                params![owner_principal, request_id],
+                Self::row_to_task,
+            )
+            .optional()?)
+    }
+
+    /// Record the planned BitTorrent publication before any file is linked.
+    pub fn record_bt_publish_plan(
+        &self,
+        task_id: &str,
+        version: i64,
+        plan: &str,
+    ) -> Result<(), StoreError> {
+        let affected = self.conn.execute(
+            "UPDATE tasks
+             SET bt_publish_plan = ?1
+             WHERE task_id = ?2 AND version = ?3 AND state IN ('running', 'verifying')",
+            params![plan, task_id, version],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::StaleVersion);
+        }
+        Ok(())
+    }
+
+    /// The stored BitTorrent publication plan, if one was recorded.
+    pub fn bt_publish_plan(&self, task_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT bt_publish_plan FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Clear a settled BitTorrent plan.
+    pub fn clear_bt_publish_plan(&self, task_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE tasks SET bt_publish_plan = NULL WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(())
+    }
+
     /// Move to the next transfer generation: the previous plan is void.
     pub fn advance_transfer_gen(
         &mut self,
@@ -1012,6 +1264,9 @@ impl TaskStore {
 
     fn recover_task(&mut self, task: TaskRecord) -> Result<bool, StoreError> {
         use crate::publish::{file_matches, PendingPublish};
+        if task.source_type == "bittorrent" {
+            return self.recover_torrent_task(task);
+        }
         let target_path = Path::new(&task.managed_target);
         let fresh = |store: &mut Self, task: &TaskRecord| -> Result<bool, StoreError> {
             if let Some(part) = task.owned_staging() {
@@ -1230,6 +1485,94 @@ impl TaskStore {
         }
 
         fresh(self, &task)
+    }
+}
+
+impl TaskStore {
+    /// Restart recovery for a BitTorrent task.
+    ///
+    /// The tracked target is the whole save directory for a multi-file import,
+    /// so the HTTP rule "the target exists ⇒ someone else owns it" must not be
+    /// applied here. A recorded publication plan settles by its own evidence;
+    /// otherwise the task simply re-queues, keeping only its admitted manifest,
+    /// and the engine reuses whatever valid pieces its control file holds.
+    fn recover_torrent_task(&mut self, task: TaskRecord) -> Result<bool, StoreError> {
+        use crate::bt_publish::{BtPublishPlan, destination_is_published};
+
+        if let Some(raw) = self.bt_publish_plan(&task.task_id)? {
+            let plan = BtPublishPlan::decode(&raw);
+            let staged_root = crate::bt_publish::dir_root(
+                &plan
+                    .as_ref()
+                    .map(|plan| plan.destination.clone())
+                    .unwrap_or_else(|| PathBuf::from(&task.managed_target)),
+                &task.task_id,
+            );
+            if let Some(plan) = plan {
+                if destination_is_published(&plan) {
+                    crate::bt_publish::remove_staging(&plan.dir_root);
+                    let _ = self.clear_bt_publish_plan(&task.task_id);
+                    let total: u64 = plan.entries.iter().map(|entry| entry.length).sum();
+                    return self.settle(
+                        &task,
+                        TaskState::Completed,
+                        total,
+                        Some(total),
+                        None,
+                        None,
+                        None,
+                        None,
+                        "recover_published",
+                    );
+                }
+                if crate::bt_publish::staging_intact(&plan) {
+                    // The stage is intact and nothing was published: discard
+                    // the half-link and let the task publish again from the
+                    // verified staging after re-checking it.
+                    return self.settle(
+                        &task,
+                        TaskState::Queued,
+                        task.bytes_written,
+                        task.total_bytes,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "recover_bt_publish",
+                    );
+                }
+            }
+            crate::bt_publish::remove_staging(&staged_root);
+            let _ = self.clear_bt_publish_plan(&task.task_id);
+            return self.settle(
+                &task,
+                TaskState::Queued,
+                0,
+                task.total_bytes,
+                None,
+                None,
+                None,
+                None,
+                "recover_requeue",
+            );
+        }
+
+        // No publication is in flight: only the manifest must survive. Its
+        // staging is rebuilt by the next activation, so nothing else is kept.
+        if task.state == TaskState::Running || task.state == TaskState::Verifying {
+            return self.settle(
+                &task,
+                TaskState::Queued,
+                task.bytes_written,
+                task.total_bytes,
+                None,
+                None,
+                None,
+                None,
+                "recover_bt_requeue",
+            );
+        }
+        Ok(false)
     }
 }
 
@@ -1503,6 +1846,7 @@ impl TaskStore {
                         origin_key: input.origin_key,
                         managed_target: input.managed_target,
                         checksum,
+                        torrent: None,
                     },
                     &task_id,
                 )?;
@@ -1535,6 +1879,7 @@ mod tests {
             origin_key: "http://127.0.0.1:8080".to_owned(),
             managed_target: "C:/tmp/file.bin".to_owned(),
             checksum: None,
+            torrent: None,
         }
     }
 
@@ -2032,6 +2377,7 @@ mod tests {
             origin_key: "http://127.0.0.1:8080".to_owned(),
             managed_target: target.to_owned(),
             checksum: None,
+            torrent: None,
         };
 
         let (t1, _) = store

@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-008
-status: drafting
+status: execution_done
 feature_name: AutoGet BitTorrent 首版
 author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-01
 plan_revision: 1
-current_step: 0
+current_step: 6
 total_steps: 8
 depends_on: [PLAN-002, PLAN-003, PLAN-004, PLAN-006]
 supersedes_spec_components: [docs/specs/downloads-service.md, docs/specs/download-center-and-featurepack.md]
@@ -108,16 +108,21 @@ AutoGet 继续管理任务 ID、授权目录、SQLite 记录、调度、状态�
     CLI 结论：`metadata` 场景 magnet + `--bt-metadata-only --bt-save-metadata` 得 `660cacc2…torrent`，载荷文件 0 个，证明确认前零载荷；`select`/`boundary` 场景 `--select-file=2` 目标 40960 B sha256 `9508e7a5…` 与夹具一致，但 aria2 **同时预分配了未选文件**（`episode-01.bin` 102400 B、`readme.txt` 7168 B 为占位内容，sha256 与夹具不符）——因此发布必须只搬选中文件，未选占位不得进入结果；`resume` 场景限速中途 kill 后重跑，终值 sha256 `cd60f17d…` 与夹具一致；`seedstop` 场景 `--seed-time=0` 完成后进程退出码 0；`noclobber` 场景目标已存在时 aria2 以退出码 13 拒绝且既有 24 B 文件未被改动。
     RPC 结论（服务采用的通道）：`--enable-rpc --rpc-listen-all=false --rpc-secret=<随机>` 仅回环可用；`aria2.tellStatus` 提供 `status/completedLength/totalLength/files[].selected/numSeeders/connections/downloadSpeed`；`forcePause`→`unpause` 期间 `completedLength` 保留；**完成后 worker 不会自行退出**，须服务侧 `aria2.shutdown` 或回收自有子进程；magnet 元数据经 `aria2.addUri([[magnet]], {"bt-metadata-only":"true","bt-save-metadata":"true"})` 2.5 s 完成并落盘同名 `.torrent`，回算 infohash 与 btih 一致且载荷目录为空；跨 worker 恢复实测 `probe_rpc3` 首个 worker 暂停在 16384 B，新 worker 首轮 `completedLength` 即 16384 → 复用了 `.aria2` 控制文件的已校验片段，最终 sha256 `cd60f17d…` 一致。
     冻结裁决：① 引擎为受管 aria2c 子进程，每任务一个，端口与 RPC 密钥随机、仅回环、退出只回收本服务启动的 PID；② 元数据走 `bt-metadata-only`，确认前不写载荷；③ 选择用 1-based `select-file`，结果以脚本自行核验的 piece 哈希为准而非 aria2 的目录内容；④ 完成后由服务 shutdown 并等待退出，禁止做种（`seed-time=0`）；⑤ 资源上限从 AutoGet 调度读取，worker 侧使用 `--max-overall-download-limit` 等显式参数，不沿用 HTTP 每 origin/每文件预算；⑥ 分发材料为官方 zip + 固定摘要 + 包内 `COPYING`（GPLv2，附源码来源链接），由 T-07/AC-07 复核。
-- [ ] T-02 接入元数据准入与选文件
+- [x] T-02 接入元数据准入与选文件
   - owner_stage: work。依赖 T-01。以新 BT 输入和现有鉴权链处理导入、去重、路径和资源预算，建立待确认状态。走 V-01、V-02。
-- [ ] T-03 接入调度、worker 和重启恢复
+  - 证据（2026-12-01）：新增 `src/torrent.rs`（自写 bencode 解码 + 准入 + magnet 解析 + 选中范围 piece 重组校验）、`src/bt_service.rs`（导入/清单/选择/元数据获取）。`.torrent` 在创建任务前解析准入，不合规清单不产生任务；magnet 任务先以占位目标创建，`bt-metadata-only` 取得清单并核对 btih 后改写为真实发布目标（修复：此前多文件 magnet 会把占位路径当作发布目标）。清单落在服务数据目录 `meta/<task_id>.torrent`，确认前保存目录零写入。授权复用 `submit`/`get`，跨主体 403。单测：`cargo test --lib` 37/37（含 `torrent::tests` 6 例）。服务级 V-01/V-02 见 T-06。
+- [x] T-03 接入调度、worker 和重启恢复
   - owner_stage: work。依赖 T-02。扩展 `src/service.rs` 与 `src/store.rs` 的协议分派、任务槽、持久身份和恢复。走 V-03、V-05 的进程控制路径。
-- [ ] T-04 核验完整性并发布
+  - 证据（2026-12-01）：新增 `src/bittorrent.rs`（受管 aria2c worker：随机回环端口与密钥、`--stop-with-process=<服务PID>`、`create_no_window`、`Drop` 兜底 kill、`tellStatus` 进度/bitfield 解析、错误码映射）。`DownloadService` 增加 `BtLimits` 与 `engine_pid`，`run_task` 按 `source_type` 分派到 `run_torrent`。`store.rs` 增加 `AwaitingSelection` 状态、四列 BT 字段与 `bt_publish_plan` 列（沿用可重复升级模式）、`await_torrent_selection`/`confirm_torrent_selection`/`set_torrent_target`/`record_bt_publish_plan`，以及独立的 `recover_torrent_task`（不复用 HTTP 的「目标已存在即失败」规则）。取消与失败回收任务自有暂存、清单与计划。引擎关闭等待从 5 s 收紧到 300 ms 后强制结束，使单例耗时稳定在 10 秒内。
+- [x] T-04 核验完整性并发布
   - owner_stage: work。依赖 T-02、T-03。在 `src/publish.rs` 或相邻 BT 发布模块落地真实字节和清单校验，覆盖发布冲突和中断。走 V-04。
-- [ ] T-05 接入 Windows 下载中心
+  - 证据（2026-12-01）：新增 `src/bt_publish.rs`。引擎完成后先关引擎，再按清单重组选中范围覆盖的每个 piece 比对 SHA-1（不符 `piece_mismatch` 且不发布）；未选中邻居缺失时只接受引擎 bitfield 证据并单独计数。发布前写 `bt_publish_plan`，再硬链接：单文件沿用 `link_no_clobber`，多文件逐文件链接并在任一目标被占时回滚已链接项。`destination_is_published`/`staging_intact` 供重启裁决。单测 4 例（单文件不覆盖、多文件整组、被占回滚、计划未记录则不链接）。
+- [x] T-05 接入 Windows 下载中心
   - owner_stage: work。依赖 T-02–04。改 `src/front/app.at`、`src/front/downloads_store.at` 和 `src/back/`，完成导入、选文件、状态、说明和定位。
-- [ ] T-06 回归并提交执行证据
+  - 证据（2026-12-01）：代理新增 `dc_torrent_import`/`dc_torrent_manifest`/`dc_torrent_select` 与 `dc_task`，`kind=torrent` 时由代理读取路径并自行 base64（`.at` 无 base64 库），并新增 `base64_encode`。前端 `新建下载` 增加 `来源` 三态与 `.torrent` 路径、magnet 输入；清单面板可逐项勾选、默认全选、`开始下载`/`取消`；详情面板增加 BitTorrent 说明区块、`选择文件` 按钮与 `种子文件`/`磁力链接` 站点标签；`等待选择文件` 状态与具名错误文案补齐。`auto build` 前端与生成后端均通过。
+- [x] T-06 回归并提交执行证据
   - owner_stage: work。依赖 T-03–05。执行 V-01–05，复跑既有 `tests/test_service.py`、`tests/test_cli.py` 和预构建 `tests/test_dual_track.py`，记录进程、输入、字节证明和计时。
+  - 证据（2026-12-01）：新增 `tests/bt_fixture.py`（自建 tracker + aria2 做种 + 确定性字节）、`tests/test_bittorrent.py`（11 例，41.9 s）、`tests/test_bittorrent_desktop.py`（3 例，15.2 s）。单例计时：V-01 清单与 magnet 8.2 s / 元数据拒绝 1.3 s；V-02 准入 1.4 s / 跨文件 piece 部分选择 8.4 s→4.5 s（关闭等待收紧后）；V-03 暂停续传 5.4 s / 取消 1.4 s / 重启 4.6 s；V-04 单文件已占 8.3 s / 多文件已占 8.7 s / 整选择 8.6 s / 校验 8.3 s——全部 ≤10 s。桌面 V-05：路径导入+选择+定位 5.3 s、magnet 8.6 s、缺失路径 1.9 s。回归：`cargo test --lib` 37/37；`tests/test_service.py` 24/24；`tests/test_cli.py` 12/12；`tests/test_hosting.py` 6/6（并修复其先于本计划的既有失败：health 期望未含 PLAN-007 的 `handoff` 字段）；`tests/test_dual_track.py` 7/7（17.7 s）。
 - [ ] T-07 复审引擎和发布
   - owner_stage: review。依赖 T-06。复核版本、资源、拒绝/崩溃窗口、旧客户端及 SD-01/02，交 AC-06。
 - [ ] T-08 合入规范并归档
@@ -126,6 +131,9 @@ AutoGet 继续管理任务 ID、授权目录、SQLite 记录、调度、状态�
 ## 9. 复审记录
 
 - 2026-12-01 · stage new · PLAN-008 r1 · outcome pass · 已检查当前服务、旧库和发布模块、GET-007 联合验收状态、官方引擎文档。next work T-01。验证方案待执行。
+- 2026-12-01 · stage work · PLAN-008 r1 · outcome pass · worktree `D:/autostack/auto-get`（独立 clone，`main`，遵循 AutoOS AGENTS §2.1）· base_commit `794b345` · code_commit 见本次提交 · dependency_revisions: auto-lang `9ff9c8078`（只读）· task_ids T-01–T-06 · evidence: §8 各任务行、§6 测试表、`D:/autostack/plan-artifacts/plan-008/t01/`（引擎 zip/可执行摘要、`fixture/` 七个探针脚本与其 sha256、`trace.log`）· blockers: 无 · next_responsible_role: review。
+  - 修复记录（本轮发现并修正的缺陷）：① 多文件发布目标误用保存根（首版把 `managed_target` 当文件）→ 改为 `destination_in(dir, meta)` 并新增 `set_torrent_target` 供 magnet 取得清单后改写；② 取消/等待选择遗留 `.auto-get-<id>` 暂存 → 三条取消路径与 `run_task` 收尾都回收任务自有暂存、清单与计划；③ 导入在用户保存目录写清单 → 清单移入服务数据目录 `meta/<task_id>.torrent`，确认前保存目录零写入；④ 引擎 `aria2.shutdown` 耗时约 4 s 使 pause 用例达 13 s → 300 ms 宽限后强制结束；⑤ 多文件子路径已被占用时未整体拒绝 → 发布前预检并回滚。
+  - 未被本轮覆盖（交由 review/merge 与后续计划）：做种设置（路线图单独立项）、BT v2/hybrid、HLS/DASH、CLI 与其他 App 的 BT 入口；发布件尚未携带引擎分发材料（T-08/AC-07 复核项）。
 
 ## 10. 待澄清事项
 

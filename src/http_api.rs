@@ -1,3 +1,4 @@
+use crate::bt_service::ImportRequest;
 use crate::publish::{ChecksumAlgorithm, ExpectedChecksum};
 use crate::service::{
     DownloadService, HandoffError, HandoffParams, ServiceError, SubmitParams, HANDOFF_PROTOCOL,
@@ -11,6 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const INTERFACE_VERSION: &str = "downloads.fpack/1";
+/// Advertised BitTorrent contract; absent when no engine is configured.
+pub const BT_PROTOCOL: &str = "autoget.torrent/1";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Whole-file checksums `/api/submit` accepts; advertised on `/api/health`.
 const CHECKSUM_ALGORITHMS: [ChecksumAlgorithm; 2] =
@@ -67,6 +70,17 @@ struct Envelope {
     handoff_id: Option<String>,
     #[serde(default)]
     known_size: Option<u64>,
+    /// BitTorrent import: base64 `.torrent` bytes, or a magnet link.
+    #[serde(default)]
+    torrent_base64: Option<String>,
+    #[serde(default)]
+    magnet: Option<String>,
+    /// BitTorrent selection confirm: 1-based file indexes.
+    #[serde(default)]
+    files: Option<Vec<usize>>,
+    /// Directory a BitTorrent result is published into.
+    #[serde(default)]
+    target_dir: Option<String>,
 }
 
 fn parse_scope(scope: Option<&str>) -> Result<bool, ServiceError> {
@@ -192,17 +206,7 @@ async fn handle_connection(
         write_json(
             &mut stream,
             200,
-            json!({
-                "status": "ok",
-                "interface": INTERFACE_VERSION,
-                "capabilities": {
-                    "checksum_algorithms": CHECKSUM_ALGORITHMS,
-                    "handoff": {
-                        "protocol": HANDOFF_PROTOCOL,
-                        "prepare_ttl_ms": service.handoff_ttl_ms(),
-                    },
-                },
-            }),
+            health_payload(&service),
         )
         .await?;
         return Ok(());
@@ -240,6 +244,29 @@ async fn handle_connection(
     write_json(&mut stream, status, payload).await
 }
 
+/// The capability set, exactly as `/api/health` reports it.
+///
+/// `bittorrent` appears only when an engine is configured: an older or
+/// engine-less service stays a valid plain HTTP download target, and its reply
+/// carries no extra key at all.
+fn health_payload(service: &Arc<DownloadService>) -> Value {
+    let mut capabilities = json!({
+        "checksum_algorithms": CHECKSUM_ALGORITHMS,
+        "handoff": {
+            "protocol": HANDOFF_PROTOCOL,
+            "prepare_ttl_ms": service.handoff_ttl_ms(),
+        },
+    });
+    if service.bt_available() {
+        capabilities["bittorrent"] = json!({"protocol": BT_PROTOCOL, "seed_time": 0});
+    }
+    json!({
+        "status": "ok",
+        "interface": INTERFACE_VERSION,
+        "capabilities": capabilities,
+    })
+}
+
 async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> (u16, Value) {
     let op = match path {
         "/api/submit" => "submit",
@@ -255,12 +282,22 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
         "/api/handoff/confirm" => "handoff_confirm",
         "/api/handoff/get" => "handoff_get",
         "/api/handoff/abandon" => "handoff_abandon",
+        "/api/torrents/import" => "torrents_import",
+        "/api/torrents/get" => "torrents_get",
+        "/api/torrents/select" => "torrents_select",
         _ => return (404, json!({"error": "not_found"})),
     };
 
+    // BitTorrent uses the same operations as plain downloads: an import and a
+    // selection are task writes (`submit`), and a manifest read is `get`.
+    let auth_op = match op {
+        "torrents_import" | "torrents_select" => "submit",
+        "torrents_get" => "get",
+        other => other,
+    };
     let caller = match op {
         "sources" => service.authorize_any(&env.cred, &["sources", "list"]),
-        _ => service.authorize(&env.cred, op),
+        _ => service.authorize(&env.cred, auth_op),
     };
     let caller = match caller {
         Ok(c) => c,
@@ -400,6 +437,68 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
             };
             match service.receipt(&caller, &task_id) {
                 Ok(receipt) => (200, json!({"ok": true, "receipt": receipt})),
+                Err(e) => map_error(e),
+            }
+        }
+        // BitTorrent import, manifest and selection. All three reuse the task
+        // authorization of submit/get: the manifest is only visible to the
+        // task owner, and a selection is a task write.
+        "torrents_import" => {
+            let (Some(request_id), Some(target_dir)) = (env.request_id, env.target_dir) else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "request_id and target_dir are required"}),
+                );
+            };
+            let torrent = match env.torrent_base64 {
+                Some(encoded) => match crate::bittorrent::base64_decode(&encoded) {
+                    Ok(raw) => Some(raw),
+                    Err(message) => return (400, json!({"error": "invalid_request", "message": message})),
+                },
+                None => None,
+            };
+            match service.import_torrent(
+                &caller,
+                ImportRequest {
+                    request_id,
+                    target_dir: PathBuf::from(target_dir),
+                    torrent,
+                    magnet: env.magnet,
+                },
+            ) {
+                Ok((task, created)) => (200, json!({"ok": true, "created": created, "task": task})),
+                Err(e) => map_error(e),
+            }
+        }
+        "torrents_get" => {
+            let Some(task_id) = env.task_id else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id is required"}),
+                );
+            };
+            match service.torrent_manifest(&caller, &task_id) {
+                Ok(manifest) => (
+                    200,
+                    json!({"ok": true, "manifest": manifest}),
+                ),
+                Err(e) => map_error(e),
+            }
+        }
+        "torrents_select" => {
+            let (Some(task_id), Some(files)) = (env.task_id, env.files) else {
+                return (
+                    400,
+                    json!({"error": "invalid_request", "message": "task_id and files are required"}),
+                );
+            };
+            match service.confirm_torrent_selection(&caller, &task_id, files) {
+                Ok(task) => {
+                    let manifest = service
+                        .torrent_manifest(&caller, &task_id)
+                        .ok();
+                    (200, json!({"ok": true, "task": task, "manifest": manifest}))
+                }
                 Err(e) => map_error(e),
             }
         }

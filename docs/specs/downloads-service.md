@@ -1,13 +1,13 @@
 # AutoGet 后台下载服务规范（downloads-service）
 
-Status: v0.5 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`), [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (hosted entry) and [PLAN-006](../plans/archived/006-http-single-file-parallel-ranges.md) (conditional parallel ranges, per-segment resume, optional whole-file checksums, evidence-backed publish), extended by [PLAN-007](../plans/007-browser-download-handoff.md) (browser handoff intents: prepare, confirm, get, abandon).
+Status: v0.6 active; baseline delivered by [PLAN-002](../plans/archived/002-http-queue-service.md) (`f024aee695859b05331782b4a58e42e7d90d45c6`), extended by [PLAN-003](../plans/archived/003-download-center-featurepack.md) (`d2e9dfd8322ee3668aa112578dc5af1e0f89e01a`, AutoLang `8a61741ae`), [PLAN-004](../plans/archived/004-desktop-hosting-provider.md) (hosted entry) and [PLAN-006](../plans/archived/006-http-single-file-parallel-ranges.md) (conditional parallel ranges, per-segment resume, optional whole-file checksums, evidence-backed publish), [PLAN-007](../plans/archived/007-browser-download-handoff.md) (browser handoff intents: prepare, confirm, get, abandon), and [PLAN-008](008-bittorrent-downloads.md) (BitTorrent v1: manifest admission, file selection, managed engine worker, piece verification, multi-file no-clobber publish).
 
 ## 1. 定位与运行模式
 
 `downloads-service` 是 AutoGet 的单用户 loopback、单实例、SQLite 持久化后台下载服务，接口版本为 `downloads.fpack/1`。
 
 - **独立启动参数（v0.2 参数语义逐字不变）**：`--data-dir <DIR> --policy <PATH> [--bind 127.0.0.1:0] [--max-global 4] [--max-per-origin 2] [--port-file <PATH>]`。
-- **分片传输参数（PLAN-006，全部可省略，默认即生产值）**：`[--segment-threshold 16777216] [--max-segments 4] [--max-requests-global 16] [--max-requests-origin 8]`，单位为字节、个数。`--segment-threshold` 是启用分片的最小资源长度，`--max-segments` 是单任务分片上限（夹取到 1–16），两个 `--max-requests-*` 是全局与每来源在途数据请求上限（最小 1）。**交接窗口参数（PLAN-007，仅测试覆盖用）**：`[--handoff-ttl-ms 600000]` 是已准备交接意图可被确认的毫秒数（负值按 0）。托管模式不接受任何命令行参数，固定使用以上默认值。
+- **分片传输参数（PLAN-006，全部可省略，默认即生产值）**：`[--segment-threshold 16777216] [--max-segments 4] [--max-requests-global 16] [--max-requests-origin 8]`，单位为字节、个数。`--segment-threshold` 是启用分片的最小资源长度，`--max-segments` 是单任务分片上限（夹取到 1–16），两个 `--max-requests-*` 是全局与每来源在途数据请求上限（最小 1）。**交接窗口参数（PLAN-007，仅测试覆盖用）**：`[--handoff-ttl-ms 600000]` 是已准备交接意图可被确认的毫秒数（负值按 0）。**BitTorrent 参数（PLAN-008）**：`[--bt-engine <PATH>]` 是受管 `aria2c` 执行件路径（缺省不启用 BitTorrent，接口不声明该能力）；`[--bt-max-peers 50]`、`[--bt-seed-time 0]`、`[--bt-stop-timeout 60]` 是该任务的同伴数、完成后做种秒数（首版固定 0）与无进展超时秒数。托管模式不接受任何命令行参数，固定使用以上默认值；托管启动从 `DOWNLOADS_BT_ENGINE` 读取随发布件携带的引擎路径。
 - **托管启动（AutoUI daemon 宿主）**：仅当进程环境 `DOWNLOADS_HOSTED` 非空时进入，且其值必须恰为 `1`；空值仍按独立入口处理。
   - 必填项全部来自进程环境（`apps.manifest` 的 `daemon.env` 字面量 + `env_port` 键）：`DOWNLOADS_SERVICE_PORT`（清单 `env_port`，1–65535）、`DOWNLOADS_DATA_DIR`（SQLite 与 `service.lock` 所在数据根，须与清单 `data_root` 一致）、`DOWNLOADS_POLICY`（须为启动时可读、可解析的 policy 文件）。
   - 路径值由服务展开 `%VAR%`、`$VAR`、`${VAR}`；展开后仍含变量或不是绝对路径即拒绝。
@@ -23,9 +23,10 @@ Status: v0.5 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 每条任务记录包含：`seq`（单调自增）、`task_id`、`owner_principal`、`source_app_id`、`request_id`、`source_type`、`source_ref`、`origin_key`、`managed_target`、`state`、`bytes_written`、`total_bytes`、`etag`、`part_path`、`version`、`error_code`、`error_message`、`created_at`、`updated_at`。
 - **PLAN-006 增量**：`checksum_algo` / `checksum_value`（提交时给定的预期整文件校验，规范化为小写十六进制；JSON 中为 `checksum: {"algorithm","value"}`，缺省为 `null`）、`transfer_gen`（传输代次，每次回退单连接加一，JSON 同名暴露）、`evidence`（该任务的发布是否要求发布证据；PLAN-006 起创建的任务均为 1，旧行为 0）、发布意图三列 `publish_part` / `publish_total` / `publish_identity`（仅在一次发布的“意图已记录、完成记录未写”窗口内非空，不对外暴露）。分片任务的 `part_path` 是暂存目录（`<目标目录>/.auto-get-<task_id>/`，内含 `seg-<序号>` 与组装文件 `assemble.part`），单连接任务仍是单个 `.part` 文件。
 - **`handoffs` 表（PLAN-007）**：`(owner_principal, handoff_id)` 为主键，保存浏览器宿主准备的一次交接意图：`fingerprint`（URL 与受管目标的摘要，同键异参据此判定）、`input`（确认时创建任务所需的全部字段，JSON）、`state`（`prepared` → `confirmed` 或 `abandoned`）、`abandon_reason`（`caller` 或 `expired`）、`task_id`（确认后唯一任务的 ID）、`known_size`（浏览器报告的候选大小，可空，仅展示）。意图不是任务：不进入调度、`/api/list` 与 `/api/sources`，直到确认在同一事务内创建任务并把它置为 `confirmed`。
+- **BitTorrent 列（PLAN-008）**：`torrent_info_hash`（v1 info hash，40 位小写十六进制）、`torrent_name`（单文件名或多文件目录名）、`torrent_selected`（逗号分隔的 1 基文件序号，确认前为 NULL）、`torrent_meta_path`（该任务已准入 `info` 字节的落盘路径，只在服务数据目录 `meta/<task_id>.torrent` 下被视为有效）、`bt_publish_plan`（一次 BitTorrent 发布「计划已记录、完成记录未写」窗口内的计划 JSON，对外不暴露）。多文件任务的 `managed_target` 是发布目录 `<保存目录>/<torrent name>`，单文件任务是 `<保存目录>/<文件名>`。
 - **`segments` 表（PLAN-006）**：`(task_id, idx)` 为主键，`gen`、`start_byte`、`end_byte`（含端点）为规划区间，`persisted` 是已同步到磁盘并落库的字节数，也是恢复时唯一可信的长度。
 
-- 状态集合：`queued`、`resolving`、`running`、`verifying`、`completed`、`paused`、`failed`、`canceled`。
+- 状态集合：`queued`、`resolving`、`running`、`verifying`、`completed`、`paused`、`failed`、`canceled`，以及仅 BitTorrent 使用的 `awaiting_selection`（清单已准入、等待用户确认文件集合；它不占调度槽、不传输载荷，可暂停或取消）。
 - 乐观并发控制：进度与状态流转均校验 `WHERE task_id = ? AND version = ?` 并递增 `version`，过时版本事件返回冲突错误且不覆盖状态。
 - 操作回执：`receipts` 表持久化每次关键状态流转（`submit`、`start`、`pause`、`resume`、`cancel`、`retry`、`complete`、`fail`、`recover_*`），支持通过 `/api/receipt` 读取最新回执。
 
@@ -79,6 +80,15 @@ Status: v0.5 active; baseline delivered by [PLAN-002](../plans/archived/002-http
 运行中被终止的分片任务重启后重新排队，并在复用任何分片之前用带 `If-Range` 的探测重新证明远端身份。
 
 交接意图随 SQLite 持久（PLAN-007）：服务重启后 `prepared` 意图在窗口内仍可确认，`confirmed` 意图仍指向原任务，因此丢失的准备或确认响应由 `get` 查询或同参重放收敛到同一个任务。窗口不因重启重置：过期在该意图的下一次 `prepare` 重放、`confirm`、`get` 或 `abandon` 时判定（惰性），判定后状态为 `abandoned` / `expired`。
+
+## 5.1 BitTorrent v1（PLAN-008）
+
+- **引擎**：受管 `aria2c` 子进程，每个任务激活一个。它只监听随机回环端口，RPC 仅回环、每次启动随机密钥且禁用 DHT/LPD/Web seed 与 torrent 跟随。进程以 `--stop-with-process=<服务PID>` 启动，退出只回收本服务启动的 PID；完成后服务先 `shutdown`、短宽限后强制结束，禁止做种（`--seed-time=0`）。
+- **准入**：`.torrent` 由受管代理读取字节、base64 交给服务；服务在创建任务前解析并准入，不合规清单不产生任务。拒绝项：bencode 畸形、`meta version`（v2/hybrid）、piece 长度不在 16 KiB–16 MiB、文件数超 2000、名字/路径为空或含 `..`/绝对路径/反斜杠/控制字符/Windows 保留名/尾随点或空格、大小写归一后重复的路径、info 字典重复键、声明总长与 piece 数不一致、单文件与文件列表并存。magnet 只接受 `urn:btih:` 的 40 位十六进制或 32 位 base32；任务先以占位目标创建，元数据经 `bt-metadata-only` 取得（仅元数据，不写载荷）并核对 btih 后才改写为真实发布目标并进入 `awaiting_selection`。
+- **选择与资源**：确认的文件集合去重、按 1 基序号校验，统计选中总量；超过 `max_selection_bytes`（默认 64 GiB）或暂存与最终副本放不下时具名拒绝且不调度。跨文件 piece 由服务自行重组校验，未选中邻居不在暂存时只接受引擎 bitfield 认定该 piece 完整这一证据，并单独计数。
+- **校验与发布**：引擎报告完成后服务关闭引擎，再按 torrent 清单重组选中范围覆盖的每个 piece 并比对 SHA-1；任一不符以 `piece_mismatch` 失败且不发布。发布前把计划（暂存根、目标、每个选中文件的相对路径/长度/文件身份）写入 `bt_publish_plan`，然后硬链接：单文件沿用既有不覆盖合同，多文件在目标目录逐个硬链接，任一目标已存在则回滚本次已链接的文件并保留外来内容。发布成功才标记 `completed`。
+- **恢复**：启动扫描未终结 BitTorrent 任务。存在发布计划时按计划裁决——目标已是所发布文件则补记完成，暂存完好则重新排队重发布，否则清理并重排。无发布计划时仅保留已准入清单并置回 `queued`；引擎的 `.aria2` 控制文件使同一任务的新 worker 复用已校验片段。取消删除任务自有暂存（`<保存目录>/.auto-get-<task_id>/`）、该任务清单与发布计划。
+- **接口**：`POST /api/torrents/import`（`request_id`、`target_dir` 与 `torrent_base64` 或 `magnet` 二选一，要求 `submit`）、`POST /api/torrents/get`（`task_id`，要求 `get`，返回 `manifest`）、`POST /api/torrents/select`（`task_id` 与 `files` 1 基数组，要求 `submit`）。三者按普通任务的主体隔离：他人任务返回 `403 permission_denied`。`/api/health` 的 `capabilities.bittorrent` 只在配置了引擎时出现（`{"protocol":"autoget.torrent/1","seed_time":0}`），未声明它的服务仍是可用的普通下载目标。具名错误码：`torrent_engine_unavailable`、`torrent_metadata`、`torrent_metadata_timeout`、`torrent_metadata_mismatch`、`torrent_malformed`、`torrent_rejected`、`torrent_selection_missing`、`torrent_selection_stale`、`torrent_unavailable`、`piece_mismatch`、`verify_io`、`destination_exists`、`insufficient_space`。回执动作增量：`metadata`（清单已准入）、`select`（选择已确认）、`recover_bt_requeue`、`recover_bt_publish`。
 
 ## 6. 边界与关联规范
 

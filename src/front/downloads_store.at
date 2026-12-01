@@ -1,5 +1,6 @@
 // downloads_store.at — State store for Standalone Download Center.
 use back.api: dc_health, dc_snapshot, dc_submit, dc_submit_checked, dc_action, dc_open_dir
+use back.api: dc_torrent_import, dc_torrent_manifest, dc_torrent_select
 use components.fp_download_list: FpTaskView
 
 type SourceNavItem {
@@ -100,6 +101,27 @@ fn error_label_of(code str) str {
     if code == "checksum_unsupported" {
         return "当前下载服务不支持所选校验算法"
     }
+    if code == "torrent_engine_unavailable" {
+        return "当前下载服务没有可用的 BitTorrent 引擎"
+    }
+    if code == "torrent_metadata" || code == "torrent_metadata_timeout" {
+        return "无法获取种子信息（torrent_metadata）"
+    }
+    if code == "torrent_metadata_mismatch" {
+        return "获取到的种子与磁力链接不一致（torrent_metadata_mismatch）"
+    }
+    if code == "torrent_rejected" || code == "torrent_malformed" {
+        return "种子清单不被接受（torrent_rejected）"
+    }
+    if code == "piece_mismatch" {
+        return "片段校验失败，文件未发布（piece_mismatch）"
+    }
+    if code == "torrent_unavailable" {
+        return "找不到可用的同伴或种子（torrent_unavailable）"
+    }
+    if code == "verify_io" {
+        return "校验暂存文件失败（verify_io）"
+    }
     return code
 }
 
@@ -107,7 +129,13 @@ fn state_label_of(st str) str {
     if st == "queued" {
         return "排队中"
     }
-    if st == "resolving" || st == "running" || st == "verifying" {
+    if st == "resolving" {
+        return "获取种子信息"
+    }
+    if st == "awaiting_selection" {
+        return "等待选择文件"
+    }
+    if st == "running" || st == "verifying" {
         return "下载中"
     }
     if st == "paused" {
@@ -214,6 +242,17 @@ fn str_find(s str, sub str) int {
     return -1
 }
 
+// PLAN-008: a torrent task's "site" is the swarm, not a URL.
+fn source_host_of(sref str, stype str) str {
+    if stype == "bittorrent" {
+        if sref.substr(0, 5) == "magnet" {
+            return "磁力链接"
+        }
+        return "种子文件"
+    }
+    return url_host(sref)
+}
+
 fn url_host(u str) str {
     var rest str = u
     var p int = str_find(rest, "://")
@@ -228,6 +267,14 @@ fn url_host(u str) str {
         return "—"
     }
     return rest
+}
+
+// PLAN-008: one row of the torrent file-selection panel.
+type TorrentPick {
+    index int
+    path str
+    size_label str
+    checked bool
 }
 
 store DownloadsStore {
@@ -264,6 +311,8 @@ store DownloadsStore {
         var sel_can_cancel bool = false
         var sel_can_retry bool = false
         var sel_can_open_dir bool = false
+        var sel_primary_action str = ""
+        var sel_primary_label str = ""
 
         var active_count int = 0
         var total_speed_label str = "0 B/s"
@@ -288,6 +337,24 @@ store DownloadsStore {
         var checksum_labels []str = []
         var sel_checksum_label str = ""
         var sel_error_label str = ""
+
+        // PLAN-008: BitTorrent import and file selection.
+        // "" = HTTP, "torrent" = .torrent base64, "magnet" = magnet link.
+        var new_kind str = ""
+        var new_torrent_path str = ""
+        var new_magnet str = ""
+
+        // Manifest of the task awaiting selection, when one is selected.
+        var sel_is_torrent bool = false
+        var sel_awaiting_selection bool = false
+        var sel_seed_note str = ""
+        var pick_task_id str = ""
+        var pick_info_hash str = ""
+        var pick_name str = ""
+        var pick_files []TorrentPick = []
+        var pick_selected_csv str = ""
+        var pick_total_label str = ""
+        var pick_error str = ""
 
         // Previous snapshot bytes for speed/ETA estimation
         var prev_ids []str = []
@@ -436,16 +503,147 @@ store DownloadsStore {
             }
         }
 
+        // PLAN-008: the import dialog switches between HTTP, .torrent and magnet.
+        .PickImportKind(kind) -> {
+            .new_error = ""
+            .new_kind = kind
+            if kind != "magnet" {
+                .new_magnet = ""
+            }
+            if kind != "torrent" {
+                .new_torrent_path = ""
+            }
+        }
+
+        // The proxy reads the file the user names; the UI only passes a path.
+        .EditTorrentPath(v) -> {
+            .new_kind = "torrent"
+            .new_torrent_path = v
+        }
+
+        .EditMagnet(v) -> {
+            .new_kind = "magnet"
+            .new_magnet = v
+        }
+
+        // Toggling a row rewrites the CSV the backend sends as the selection.
+        .TogglePick(index) -> {
+            .pick_error = ""
+            var parts []str = []
+            for row in .pick_files {
+                var checked bool = row.checked
+                if row.index == index {
+                    checked = !checked
+                }
+                if checked {
+                    parts.push("" + row.index)
+                }
+            }
+            var csv str = ""
+            for part in parts {
+                if csv != "" {
+                    csv = csv + ","
+                }
+                csv = csv + part
+            }
+            .pick_selected_csv = csv
+        }
+
+        .ConfirmPick -> {
+            if .pick_task_id == "" {
+                return
+            }
+            let res_raw = dc_torrent_select(.pick_task_id, .pick_selected_csv)
+            var ok bool = false
+            var err_txt str = "提交文件选择失败"
+            try {
+                let d = to_obj(res_raw)
+                if d.ok == true {
+                    ok = true
+                } else {
+                    try { err_txt = "" + d.message } catch { }
+                }
+            } catch { }
+            if ok {
+                .pick_task_id = ""
+                .pick_files = []
+                .pick_selected_csv = ""
+                .pick_error = ""
+                let epoch int = .view_epoch
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit)
+                .ApplySnapshot(raw, epoch, false)
+            } else {
+                .pick_error = err_txt
+            }
+        }
+
+        // Load the manifest of a task that is waiting for its selection.
+        .OpenPick(task_id) -> {
+            .pick_task_id = task_id
+            .pick_error = ""
+            .pick_files = []
+            .pick_selected_csv = ""
+            let res_raw = dc_torrent_manifest(task_id)
+            var ok bool = false
+            try {
+                let d = to_obj(res_raw)
+                if d.ok == true {
+                    ok = true
+                    .pick_info_hash = "" + d.manifest.info_hash
+                    .pick_name = "" + d.manifest.name
+                    .pick_total_label = format_bytes(d.manifest.total_length)
+                    var rows []TorrentPick = []
+                    var all_csv str = ""
+                    for f in d.manifest.files {
+                        let idx int = f.index
+                        let size int = f.length
+                        rows.push(TorrentPick {
+                            index: idx,
+                            path: "" + f.path,
+                            size_label: format_bytes(size),
+                            checked: true,
+                        })
+                        if all_csv != "" {
+                            all_csv = all_csv + ","
+                        }
+                        all_csv = all_csv + "" + idx
+                    }
+                    .pick_files = rows
+                    .pick_selected_csv = all_csv
+                } else {
+                    try { .pick_error = "" + d.message } catch { }
+                }
+            } catch { }
+            if !ok && .pick_error == "" {
+                .pick_error = "无法读取种子清单"
+            }
+        }
+
+        .ClosePick -> {
+            .pick_task_id = ""
+            .pick_files = []
+            .pick_selected_csv = ""
+            .pick_error = ""
+        }
+
         .SubmitNew -> {
             if .new_request_id == "" {
                 .req_seq = .req_seq + 1
                 .new_request_id = `dc-req-${.req_seq}`
             }
             var res_raw str = ""
-            if .new_checksum_algo == "" {
-                res_raw = dc_submit(.new_request_id, .new_url, .new_filename)
+            if .new_kind == "torrent" {
+                res_raw = dc_torrent_import(.new_request_id, "torrent", .new_torrent_path, "")
             } else {
-                res_raw = dc_submit_checked(.new_request_id, .new_url, .new_filename, .new_checksum_algo, .new_checksum_value)
+                if .new_kind == "magnet" {
+                    res_raw = dc_torrent_import(.new_request_id, "magnet", .new_magnet, "")
+                } else {
+                    if .new_checksum_algo == "" {
+                        res_raw = dc_submit(.new_request_id, .new_url, .new_filename)
+                    } else {
+                        res_raw = dc_submit_checked(.new_request_id, .new_url, .new_filename, .new_checksum_algo, .new_checksum_value)
+                    }
+                }
             }
             var ok bool = false
             var err_txt str = "创建下载失败"
@@ -467,6 +665,9 @@ store DownloadsStore {
                 .new_error = ""
                 .new_checksum_algo = ""
                 .new_checksum_value = ""
+                .new_kind = ""
+                .new_torrent_path = ""
+                .new_magnet = ""
                 if new_tid != "" {
                     .selected_id = new_tid
                 }
@@ -488,6 +689,9 @@ store DownloadsStore {
                 tid = payload.substr(colon + 1, payload.len() - colon - 1)
             }
             if tid != "" {
+                if act == "open_pick" {
+                    .OpenPick(tid)
+                } else {
                 if act == "open_dir" {
                     let res_raw = dc_open_dir(tid)
                     try {
@@ -515,6 +719,7 @@ store DownloadsStore {
                         let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit)
                         .ApplySnapshot(raw, epoch, false)
                     }
+                }
                 }
             }
         }
@@ -672,6 +877,8 @@ store DownloadsStore {
                         } catch { }
                         ck_ids.push(tid)
                         ck_labels.push(ck_lbl)
+                        var stype str = ""
+                        try { stype = "" + t.source_type } catch { }
                         var ecode str = ""
                         var emsg str = ""
                         try {
@@ -731,9 +938,10 @@ store DownloadsStore {
                             eta_lbl = format_eta(tb - bw, bps)
                         }
 
+                        let awaiting bool = st == "awaiting_selection"
                         let can_p bool = st == "queued" || st == "resolving" || st == "running"
                         let can_r bool = st == "paused"
-                        let can_c bool = st == "queued" || st == "resolving" || st == "running" || st == "verifying" || st == "paused"
+                        let can_c bool = st == "queued" || st == "resolving" || st == "running" || st == "verifying" || st == "paused" || awaiting
                         let can_rt bool = st == "failed" || st == "canceled"
                         let can_od bool = st == "completed"
 
@@ -763,13 +971,20 @@ store DownloadsStore {
                         if p_act != "" {
                             act_pay = `${p_act}:${tid}`
                         }
+                        // A torrent waiting for its selection offers that as the
+                        // primary action instead of a playback control.
+                        if awaiting {
+                            p_act = "open_pick"
+                            p_lbl = "选择文件"
+                            act_pay = `open_pick:${tid}`
+                        }
 
                         next_tasks.push(FpTaskView {
                             task_id: tid,
                             file_name: path_basename(target),
                             source_app_id: sapp,
                             source_app_name: app_display_name(sapp),
-                            host_domain: url_host(sref),
+                            host_domain: source_host_of(sref, stype),
                             save_dir: path_parent(target),
                             managed_target: target,
                             state: st,
@@ -857,7 +1072,15 @@ store DownloadsStore {
                     .sel_can_cancel = t.can_cancel
                     .sel_can_retry = t.can_retry
                     .sel_can_open_dir = t.can_open_dir
+                    .sel_awaiting_selection = t.primary_action == "open_pick"
+                    .sel_is_torrent = t.host_domain == "磁力链接" || t.host_domain == "种子文件"
+                    .sel_seed_note = ""
+                    .sel_primary_action = t.primary_action
+                    .sel_primary_label = t.primary_label
                 }
+            }
+            if .sel_is_torrent || .sel_awaiting_selection {
+                .sel_seed_note = "下载从同伴获取片段时可能同时向对方上传已完成的片段；完成后不会继续做种。"
             }
         }
     }

@@ -110,6 +110,26 @@ pub fn validate_policy_file(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// A directory the caller may write under. Unlike `validate_target_in_scopes`
+/// the directory itself must already exist; BitTorrent needs a save root before
+/// the torrent's own name is known.
+pub fn validate_dir_in_scopes(
+    caller: &AuthorizedCaller,
+    dir: &Path,
+) -> Result<PathBuf, PolicyError> {
+    let canon = fs::canonicalize(dir)
+        .map_err(|_| PolicyError::PermissionDenied("target directory does not exist"))?;
+    if !canon.is_dir() {
+        return Err(PolicyError::PermissionDenied("target is not a directory"));
+    }
+    if !caller.dir_scopes.iter().any(|scope| canon.starts_with(scope)) {
+        return Err(PolicyError::PermissionDenied(
+            "target path outside authorized dir_scopes",
+        ));
+    }
+    Ok(canon)
+}
+
 pub fn validate_target_in_scopes(
     caller: &AuthorizedCaller,
     target: &Path,

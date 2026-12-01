@@ -1,3 +1,4 @@
+use crate::bt_service::BtLimits;
 use crate::engine::{
     is_strong_etag, run_resumable_download, EngineOutcome, ResumeInput, TransferControl,
     DEFAULT_TOTAL_TIMEOUT,
@@ -19,10 +20,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{Notify, Semaphore};
 
-struct ActiveWorker {
-    origin_key: String,
-    control: Arc<TransferControl>,
-    done_notify: Arc<Notify>,
+pub(crate) struct ActiveWorker {
+    pub(crate) origin_key: String,
+    pub(crate) control: Arc<TransferControl>,
+    pub(crate) done_notify: Arc<Notify>,
+    /// The engine process this activation started, if it is a BitTorrent task.
+    pub(crate) engine_pid: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -62,6 +65,11 @@ impl From<StoreError> for ServiceError {
     }
 }
 
+/// The directory a store was opened from, for per-task side files.
+fn data_dir_of(store: &mut TaskStore) -> PathBuf {
+    store.data_dir()
+}
+
 pub struct SubmitParams {
     pub request_id: String,
     pub url: String,
@@ -70,7 +78,7 @@ pub struct SubmitParams {
 }
 
 pub struct DownloadService {
-    store: Mutex<TaskStore>,
+    pub(crate) store: Mutex<TaskStore>,
     policy: PolicyLoader,
     client: reqwest::Client,
     max_global: usize,
@@ -79,6 +87,10 @@ pub struct DownloadService {
     limits: TransferLimits,
     budget: Arc<OriginBudget>,
     handoff_ttl_ms: i64,
+    /// BitTorrent limits; the engine is absent unless the host configured one.
+    pub(crate) bt: BtLimits,
+    /// Root the store was opened from; BitTorrent manifests live under it.
+    pub(crate) data_dir: PathBuf,
 }
 
 enum Resumed {
@@ -152,6 +164,7 @@ impl DownloadService {
         max_per_origin: usize,
         limits: TransferLimits,
     ) -> Result<Arc<Self>, ServiceError> {
+        let data_dir = data_dir_of(&mut store);
         store.recover_on_startup()?;
         let client = reqwest::Client::builder()
             .build()
@@ -171,8 +184,18 @@ impl DownloadService {
             limits,
             budget,
             handoff_ttl_ms: DEFAULT_HANDOFF_TTL_MS,
+            bt: BtLimits::default(),
+            data_dir,
         });
         Ok(svc)
+    }
+
+    pub(crate) fn active_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, ActiveWorker>> {
+        self.active.lock().expect("active lock")
+    }
+
+    pub fn set_bt_limits(&mut self, bt: BtLimits) {
+        self.bt = bt;
     }
 
     pub fn authorize(&self, cred: &str, op: &str) -> Result<AuthorizedCaller, ServiceError> {
@@ -234,6 +257,7 @@ impl DownloadService {
                         origin_key: running_task.origin_key.clone(),
                         control: control.clone(),
                         done_notify: done_notify.clone(),
+                        engine_pid: None,
                     },
                 );
                 to_spawn.push((running_task, control, done_notify));
@@ -254,7 +278,11 @@ impl DownloadService {
         control: Arc<TransferControl>,
         done_notify: Arc<Notify>,
     ) {
-        let outcome = self.execute(&mut task, &control).await;
+        let outcome = if task.source_type == "bittorrent" {
+            self.run_torrent(&mut task, &control).await
+        } else {
+            self.execute(&mut task, &control).await
+        };
 
         {
             let mut store = self.store.lock().expect("store lock");
@@ -335,6 +363,17 @@ impl DownloadService {
         {
             let mut active = self.active.lock().expect("active lock");
             active.remove(&task.task_id);
+        }
+        // A BitTorrent task keeps its staging only while it can still resume or
+        // publish; a cancelled or failed one leaves nothing behind.
+        if task.source_type == "bittorrent" {
+            if let Ok(Some(latest)) = self.store.lock().expect("store lock").get_task_internal(&task.task_id) {
+                if matches!(latest.state, TaskState::Canceled) {
+                    if let Some(staging) = latest.owned_torrent_staging() {
+                        crate::bt_publish::remove_staging(&staging);
+                    }
+                }
+            }
         }
         done_notify.notify_waiters();
         self.schedule_pending();
@@ -849,6 +888,7 @@ impl DownloadService {
                 origin_key: source.origin_key(),
                 managed_target: managed_str,
                 checksum: params.checksum,
+                torrent: None,
             })?
         };
         if created {
@@ -964,7 +1004,7 @@ impl DownloadService {
         let task = self.get_for_op(caller, task_id, "pause")?;
         match task.state {
             TaskState::Paused => return Ok(task),
-            TaskState::Queued => {
+            TaskState::Queued | TaskState::AwaitingSelection => {
                 let mut store = self.store.lock().expect("store lock");
                 return Ok(store.transition_state(
                     &task.task_id,
@@ -1052,6 +1092,9 @@ impl DownloadService {
                 if let Some(part) = task.part_path.as_deref() {
                     segments::remove_staging(Path::new(part));
                 }
+                if let Some(staging) = task.owned_torrent_staging() {
+                    crate::bt_publish::remove_staging(&staging);
+                }
                 Ok(store.transition_state(
                     &task.task_id,
                     task.version,
@@ -1077,11 +1120,42 @@ impl DownloadService {
                     control.request_cancel();
                     notified.await;
                 }
+                if let Ok(latest) = self.get_for_op(caller, task_id, "cancel") {
+                    if latest.state == TaskState::Canceled {
+                        if let Some(staging) = latest.owned_torrent_staging() {
+                            crate::bt_publish::remove_staging(&staging);
+                        }
+                        let _ = fs::remove_file(self.meta_file(&latest.task_id));
+                    }
+                }
                 self.get_for_op(caller, task_id, "cancel")
             }
             TaskState::Failed => Err(ServiceError::Conflict(
                 "cannot cancel failed task".to_owned(),
             )),
+            TaskState::AwaitingSelection => {
+                let mut store = self.store_lock();
+                if let Some(part) = task.owned_staging() {
+                    segments::remove_staging(&part);
+                }
+                if let Some(staging) = task.owned_torrent_staging() {
+                    crate::bt_publish::remove_staging(&staging);
+                }
+                let _ = fs::remove_file(self.meta_file(&task.task_id));
+                let _ = store.clear_segments(&task.task_id);
+                Ok(store.transition_state(
+                    &task.task_id,
+                    task.version,
+                    TaskState::Canceled,
+                    task.bytes_written,
+                    task.total_bytes,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("cancel"),
+                )?)
+            }
             TaskState::Completed | TaskState::Canceled => Ok(task),
         }
     }

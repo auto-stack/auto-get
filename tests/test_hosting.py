@@ -31,8 +31,19 @@ AUTO_BIN = Path(os.environ.get("AUTO_BIN", "D:/autostack/auto-man/target/debug/a
 RELEASE = ROOT / "scripts/release.py"
 
 IFACE = "downloads.fpack/1"
-# PLAN-006: `capabilities` is additive; the v1 fields are unchanged.
-HEALTH = {"status": "ok", "interface": IFACE, "capabilities": {"checksum_algorithms": ["crc32", "sha256"]}}
+# `capabilities` is additive; the v1 fields are unchanged. PLAN-006 added the
+# checksum algorithms and PLAN-007 the browser handoff window, so this is the
+# full capability set a current service advertises (PLAN-008 adds no field, but
+# does advertise its engine).
+HEALTH = {
+    "status": "ok",
+    "interface": IFACE,
+    "capabilities": {
+        "checksum_algorithms": ["crc32", "sha256"],
+        "handoff": {"protocol": "autoscape.handoff/1", "prepare_ttl_ms": 600000},
+        # No `bittorrent` key: the hosted service the checks start has no engine.
+    },
+}
 HOSTED = "DOWNLOADS_HOSTED"
 ENV_PORT = "DOWNLOADS_SERVICE_PORT"
 ENV_DATA = "DOWNLOADS_DATA_DIR"

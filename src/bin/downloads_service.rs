@@ -1,3 +1,4 @@
+use download_core::bt_service::BtLimits;
 use download_core::hosting::{self, HostedConfig};
 use download_core::http_api::serve;
 use download_core::policy::PolicyLoader;
@@ -22,6 +23,7 @@ struct Config {
     limits: TransferLimits,
     /// Test-only override; production keeps the service default.
     handoff_ttl_ms: Option<i64>,
+    bt: BtLimits,
 }
 
 impl Config {
@@ -37,6 +39,7 @@ impl Config {
             port_file: None,
             limits: TransferLimits::default(),
             handoff_ttl_ms: None,
+            bt: hosted_bt_limits(),
         }
     }
 }
@@ -50,6 +53,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut port_file = None;
     let mut limits = TransferLimits::default();
     let mut handoff_ttl_ms = None;
+    let mut bt = BtLimits::default();
 
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
@@ -105,6 +109,23 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                 limits.max_requests_origin =
                     raw.parse().map_err(|_| "invalid --max-requests-origin")?;
             }
+            "--bt-engine" => {
+                bt.engine = Some(PathBuf::from(
+                    args.next().ok_or("--bt-engine requires a path")?,
+                ));
+            }
+            "--bt-max-peers" => {
+                let raw = args.next().ok_or("--bt-max-peers requires a number")?;
+                bt.max_peers = raw.parse().map_err(|_| "invalid --bt-max-peers")?;
+            }
+            "--bt-seed-time" => {
+                let raw = args.next().ok_or("--bt-seed-time requires seconds")?;
+                bt.seed_time = raw.parse().map_err(|_| "invalid --bt-seed-time")?;
+            }
+            "--bt-stop-timeout" => {
+                let raw = args.next().ok_or("--bt-stop-timeout requires seconds")?;
+                bt.stop_timeout = raw.parse().map_err(|_| "invalid --bt-stop-timeout")?;
+            }
             "--handoff-ttl-ms" => {
                 let raw = args
                     .next()
@@ -124,7 +145,19 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
         port_file,
         limits,
         handoff_ttl_ms,
+        bt,
     })
+}
+
+/// The hosted launcher points at the engine it shipped, when it did.
+fn hosted_bt_limits() -> BtLimits {
+    let mut limits = BtLimits::default();
+    if let Ok(path) = env::var("DOWNLOADS_BT_ENGINE") {
+        if !path.trim().is_empty() {
+            limits.engine = Some(PathBuf::from(path));
+        }
+    }
+    limits
 }
 
 /// Hosted mode when the environment opts in; otherwise the standalone CLI.
@@ -185,6 +218,9 @@ async fn main() -> ExitCode {
         if let Some(inner) = Arc::get_mut(&mut service) {
             inner.set_handoff_ttl_ms(ttl_ms);
         }
+    }
+    if let Some(inner) = Arc::get_mut(&mut service) {
+        inner.set_bt_limits(cfg.bt.clone());
     }
 
     let listener = match TcpListener::bind(&cfg.bind).await {

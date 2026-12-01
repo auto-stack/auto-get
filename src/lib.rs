@@ -1,3 +1,6 @@
+pub mod bittorrent;
+pub mod bt_publish;
+pub mod bt_service;
 pub mod engine;
 pub mod hosting;
 pub mod http_api;
@@ -6,6 +9,7 @@ pub mod publish;
 pub mod segments;
 pub mod service;
 pub mod store;
+pub mod torrent;
 
 use a2r_std::http::{transfer_download, transfer_wait_typed, TransferOutcome};
 use percent_encoding::percent_decode_str;

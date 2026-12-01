@@ -53,6 +53,28 @@ pub fn dc_submit_checked(request_id str, url str, filename str, checksum_algorit
     return db.dc_submit_checked(request_id, url, filename, checksum_algorithm, checksum_value)
 }
 
+// PLAN-008: BitTorrent import (kind "torrent" with base64 bytes, or "magnet"),
+// the admitted manifest for file selection, and the confirmed selection.
+#[api(method = "POST", path = "/api/dc/torrent_import")]
+pub fn dc_torrent_import(request_id str, kind str, payload str, target_dir str) str {
+    return db.dc_torrent_import(request_id, kind, payload, target_dir)
+}
+
+#[api(method = "POST", path = "/api/dc/task")]
+pub fn dc_task(task_id str) str {
+    return db.dc_task(task_id)
+}
+
+#[api(method = "POST", path = "/api/dc/torrent_manifest")]
+pub fn dc_torrent_manifest(task_id str) str {
+    return db.dc_torrent_manifest(task_id)
+}
+
+#[api(method = "POST", path = "/api/dc/torrent_select")]
+pub fn dc_torrent_select(task_id str, files_csv str) str {
+    return db.dc_torrent_select(task_id, files_csv)
+}
+
 #[api(method = "POST", path = "/api/dc/action")]
 pub fn dc_action(task_id str, action str) str {
     return db.dc_action(task_id, action)

@@ -22,6 +22,14 @@ widget App {
         PickChecksumAlgo(str),
         SubmitNew,
         RunDetailAction(str),
+        // PLAN-008: BitTorrent import and file selection.
+        PickImportKind(str),
+        EditMagnet(str),
+        EditTorrentPath(str),
+        TogglePick(int),
+        ConfirmPick,
+        ClosePick,
+        OpenPick(str),
     }
 
     model {
@@ -158,7 +166,72 @@ widget App {
                                     text "取消" { style: "text-xs" }
                                 }
                             }
-                            // Optional whole-file checksum: none (default), CRC32 or SHA-256.
+                            // PLAN-008: choose the import kind. HTTP keeps the
+                            // default so existing callers see no change.
+                            row {
+                                style: "w-full items-center gap-2"
+                                text "来源" { style: "text-xs text-muted-foreground shrink-0" }
+                                if .store.new_kind == "" {
+                                    button {
+                                        onclick: .PickImportKind("")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                        text "链接" { style: "text-xs" }
+                                    }
+                                } else {
+                                    button {
+                                        onclick: .PickImportKind("")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-foreground hover:bg-accent cursor-pointer"
+                                        text "链接" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.new_kind == "torrent" {
+                                    button {
+                                        onclick: .PickImportKind("torrent")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                        text "种子文件" { style: "text-xs" }
+                                    }
+                                } else {
+                                    button {
+                                        onclick: .PickImportKind("torrent")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-foreground hover:bg-accent cursor-pointer"
+                                        text "种子文件" { style: "text-xs" }
+                                    }
+                                }
+                                if .store.new_kind == "magnet" {
+                                    button {
+                                        onclick: .PickImportKind("magnet")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium cursor-pointer"
+                                        text "磁力链接" { style: "text-xs" }
+                                    }
+                                } else {
+                                    button {
+                                        onclick: .PickImportKind("magnet")
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-foreground hover:bg-accent cursor-pointer"
+                                        text "磁力链接" { style: "text-xs" }
+                                    }
+                                }
+                            }
+                            if .store.new_kind == "magnet" {
+                                input {
+                                    value: .store.new_magnet
+                                    oninput: .EditMagnet
+                                    placeholder: "magnet:?xt=urn:btih:…"
+                                    style: "w-full h-9 px-3 rounded-md border border-border bg-background text-sm text-foreground outline-none focus:border-primary"
+                                }
+                            }
+                            if .store.new_kind == "torrent" {
+                                input {
+                                    value: .store.new_torrent_path
+                                    oninput: .EditTorrentPath
+                                    placeholder: "种子文件的完整路径（.torrent）"
+                                    style: "w-full h-9 px-3 rounded-md border border-border bg-background text-sm text-foreground outline-none focus:border-primary"
+                                }
+                            }
+                            if .store.new_kind != "" {
+                                text "种子下载会先读取清单；提交后在任务里选择要下载的文件，确认前不会传输任何载荷。" { style: "text-xs text-muted-foreground" }
+                            }
+                            // Optional whole-file checksum, for HTTP downloads only.
+                            if .store.new_kind == "" {
                             row {
                                 style: "w-full items-center gap-2"
                                 text "校验" { style: "text-xs text-muted-foreground shrink-0" }
@@ -210,8 +283,61 @@ widget App {
                                     }
                                 }
                             }
+                            }
                             if .store.new_error != "" {
                                 text .store.new_error { style: "text-xs text-destructive" }
+                            }
+                        }
+                    }
+
+                    // PLAN-008: file selection for a torrent task. It stays open
+                    // until confirmed or closed, and nothing is transferred
+                    // while the task waits here.
+                    if .store.pick_task_id != "" {
+                        col {
+                            style: "w-full gap-2 px-6 py-3 border-b border-border bg-primary/5"
+                            row {
+                                style: "w-full items-center justify-between gap-2"
+                                col {
+                                    style: "gap-0.5 min-w-0"
+                                    text `选择要下载的文件 · ${.store.pick_name}` { style: "text-sm font-semibold text-foreground truncate" }
+                                    text `${.store.pick_files.len()} 个文件，共 ${.store.pick_total_label}` { style: "text-xs text-muted-foreground" }
+                                }
+                                row {
+                                    style: "items-center gap-2 shrink-0"
+                                    button {
+                                        onclick: .ConfirmPick
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 cursor-pointer"
+                                        text "开始下载" { style: "text-xs" }
+                                    }
+                                    button {
+                                        onclick: .ClosePick
+                                        style: "h-8 w-auto border border-border px-3 rounded-md bg-background text-xs text-muted-foreground hover:bg-accent cursor-pointer"
+                                        text "取消" { style: "text-xs" }
+                                    }
+                                }
+                            }
+                            col {
+                                style: "w-full max-h-56 overflow-y-auto gap-1"
+                                for f in .store.pick_files {
+                                    row {
+                                        style: "w-full items-center gap-2 px-2 py-1 rounded-md bg-background/60"
+                                        button {
+                                            onclick: .TogglePick(f.index)
+                                            style: "h-6 w-6 shrink-0 border border-border rounded bg-card text-xs text-foreground cursor-pointer"
+                                            if f.checked {
+                                                text "✓" { style: "text-xs" }
+                                            } else {
+                                                text "" { style: "text-xs" }
+                                            }
+                                        }
+                                        text f.path { style: "flex-1 text-xs text-foreground truncate" }
+                                        text f.size_label { style: "text-xs text-muted-foreground tabular-nums shrink-0" }
+                                    }
+                                }
+                            }
+                            if .store.pick_error != "" {
+                                text .store.pick_error { style: "text-xs text-destructive" }
                             }
                         }
                     }
@@ -316,8 +442,25 @@ widget App {
                                 }
                             }
 
+                            // PLAN-008: what a torrent task is, and the seeding
+                            // disclosure the plan requires before any transfer.
+                            if .store.sel_seed_note != "" {
+                                col {
+                                    style: "w-full p-2.5 rounded-lg bg-primary/5 border border-primary/20 gap-1"
+                                    text "BitTorrent 下载" { style: "text-xs font-semibold text-foreground" }
+                                    text .store.sel_seed_note { style: "text-xs text-muted-foreground" }
+                                }
+                            }
+
                             row {
                                 style: "w-full flex-wrap gap-2 pt-2"
+                                if .store.sel_awaiting_selection {
+                                    button {
+                                        onclick: .RunDetailAction("open_pick")
+                                        style: "h-8 w-auto border-0 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 cursor-pointer"
+                                        text "选择文件" { style: "text-xs" }
+                                    }
+                                }
                                 if .store.sel_can_pause {
                                     button {
                                         onclick: .RunDetailAction("pause")
@@ -385,5 +528,9 @@ widget App {
         .PickChecksumAlgo(a) -> { store.PickChecksumAlgo(a) }
         .SubmitNew -> { store.SubmitNew() }
         .RunDetailAction(act) -> { store.RunAction(act) }
+        .TogglePick(index) -> { store.TogglePick(index) }
+        .ConfirmPick -> { store.ConfirmPick() }
+        .ClosePick -> { store.ClosePick() }
+        .OpenPick(tid) -> { store.OpenPick(tid) }
     }
 }
