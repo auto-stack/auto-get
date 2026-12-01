@@ -360,7 +360,7 @@ impl DownloadService {
     }
 
     /// Resolve a magnet's metadata inside its own task, then park for selection.
-    async fn fetch_magnet_metadata(self: Arc<Self>, task_id: String) {
+    pub(crate) async fn fetch_magnet_metadata(self: Arc<Self>, task_id: String) {
         let task = match self.store_lock().get_task_internal(&task_id) {
             Ok(Some(task)) => task,
             _ => return,
@@ -391,6 +391,12 @@ impl DownloadService {
             Ok::<Vec<u8>, (&'static str, String)>(raw)
         };
         let fetched = tokio::time::timeout(Duration::from_secs(self.bt.metadata_timeout), outcome).await;
+        // A cancel or pause that landed while the fetch ran ends it here; the
+        // task keeps whatever state the user chose.
+        if !self.still_resolving(&task_id) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
         let result = match fetched {
             Ok(Ok(raw)) => raw,
             Ok(Err((code, message))) => {
@@ -515,6 +521,15 @@ impl DownloadService {
             .store_lock()
             .fail_if_active(task_id, task.version, code, message);
         self.reclaim_if_terminal(task_id);
+    }
+
+    /// Whether the task is still the one this fetch belongs to.
+    fn still_resolving(&self, task_id: &str) -> bool {
+        self.store_lock()
+            .get_task_internal(task_id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| task.state == TaskState::Resolving)
     }
 
     /// Remove the side files of a task that can no longer run.

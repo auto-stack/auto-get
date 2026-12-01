@@ -517,6 +517,40 @@ class BtCase(unittest.TestCase):
             [p for p in (self.data_dir / "meta").glob("*.torrent") if task_id in p.name]
         )
 
+    def test_v03_pausing_a_resolving_magnet_returns_at_once_and_keeps_its_state(self):
+        # A magnet has no worker while it resolves, so pause must not wait for
+        # one (that would hang) and the task must stay paused afterwards.
+        _, port = self.start_daemon()
+        st, body = self.import_magnet(port, "magnet-pause", self.multi)
+        self.assertEqual(st, 200, body)
+        task_id = body["task"]["task_id"]
+        started = time.monotonic()
+        st, paused = self.api(
+            port,
+            "/api/pause",
+            {"interface_version": IFACE, "cred": CRED, "task_id": task_id},
+        )
+        self.assertLess(time.monotonic() - started, 5, "pause waited on a phantom worker")
+        self.assertEqual(st, 200, paused)
+        self.assertEqual(paused["task"]["state"], "paused")
+        # The late metadata must not move it out of paused.
+        time.sleep(3)
+        st, current = self.get_task(port, task_id)
+        self.assertEqual(current["task"]["state"], "paused", current)
+        self.assertEqual(list(self.out.iterdir()), [])
+        # Resuming a task with no manifest re-runs its metadata fetch rather
+        # than handing it to the scheduler, and it still reaches selection.
+        st, resumed = self.api(
+            port,
+            "/api/resume",
+            {"interface_version": IFACE, "cred": CRED, "task_id": task_id},
+        )
+        self.assertEqual(st, 200, resumed)
+        self.assertIn(resumed["task"]["state"], {"resolving", "queued"}, resumed)
+        parked = self.wait_state(port, task_id, {"awaiting_selection"}, timeout=90)
+        self.assertEqual(parked["state"], "awaiting_selection", parked)
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_v03_a_resolving_magnet_is_never_picked_up_by_the_scheduler(self):
         # Review F2: a concurrent schedule must not run a task with no manifest.
         _, port = self.start_daemon()

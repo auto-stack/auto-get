@@ -1748,7 +1748,8 @@ impl TaskStore {
             );
         }
         if task.state.is_terminal() {
-            // A cancelled or failed task keeps nothing on disk.
+            // A cancelled or failed task keeps nothing on disk, and no stale
+            // plan may outlive it.
             crp_remove_fetch(&self.data_dir, &task.task_id);
             let _ = fs::remove_file(crate::bt_service::manifest_path_for(
                 &self.data_dir,
@@ -1757,6 +1758,7 @@ impl TaskStore {
             if let Some(staging) = task.owned_torrent_staging() {
                 crate::bt_publish::remove_staging(&staging);
             }
+            let _ = self.clear_bt_publish_plan(&task.task_id);
         }
         Ok(false)
     }

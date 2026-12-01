@@ -1004,7 +1004,9 @@ impl DownloadService {
         let task = self.get_for_op(caller, task_id, "pause")?;
         match task.state {
             TaskState::Paused => return Ok(task),
-            TaskState::Queued | TaskState::AwaitingSelection => {
+            // A magnet resolving its metadata has no worker to wait for; its
+            // fetch notices the new state and stops.
+            TaskState::Queued | TaskState::AwaitingSelection | TaskState::Resolving => {
                 let mut store = self.store.lock().expect("store lock");
                 return Ok(store.transition_state(
                     &task.task_id,
@@ -1019,7 +1021,7 @@ impl DownloadService {
                     Some("pause"),
                 )?);
             }
-            TaskState::Running | TaskState::Resolving => {
+            TaskState::Running => {
                 let worker_info = {
                     let active = self.active.lock().expect("active lock");
                     active
@@ -1052,21 +1054,49 @@ impl DownloadService {
                 task.state.as_str()
             )));
         }
-        let updated = {
+        // A BitTorrent task with no manifest yet resumes into `resolving`, not
+        // the schedulable queue: its metadata fetch has to run again first.
+        let resumable_without_manifest =
+            task.source_type == "bittorrent" && task.torrent_meta_path.is_none();
+        let (updated, restart_fetch) = {
             let mut store = self.store.lock().expect("store lock");
-            store.transition_state(
-                &task.task_id,
-                task.version,
-                TaskState::Queued,
-                task.bytes_written,
-                task.total_bytes,
-                task.etag.as_deref(),
-                task.part_path.as_deref(),
-                None,
-                None,
-                Some("resume"),
-            )?
+            if resumable_without_manifest {
+                let resolving = store.transition_state(
+                    &task.task_id,
+                    task.version,
+                    TaskState::Resolving,
+                    task.bytes_written,
+                    task.total_bytes,
+                    task.etag.as_deref(),
+                    task.part_path.as_deref(),
+                    None,
+                    None,
+                    Some("resume"),
+                )?;
+                (resolving, true)
+            } else {
+                let queued = store.transition_state(
+                    &task.task_id,
+                    task.version,
+                    TaskState::Queued,
+                    task.bytes_written,
+                    task.total_bytes,
+                    task.etag.as_deref(),
+                    task.part_path.as_deref(),
+                    None,
+                    None,
+                    Some("resume"),
+                )?;
+                (queued, false)
+            }
         };
+        if restart_fetch {
+            let svc = Arc::clone(self);
+            let task_id = updated.task_id.clone();
+            tokio::spawn(async move {
+                svc.fetch_magnet_metadata(task_id).await;
+            });
+        }
         self.schedule_pending();
         Ok(self
             .store
