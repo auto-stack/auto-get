@@ -227,7 +227,7 @@ pub fn publish_verified(
             ));
         }
     } else if let Ok(meta) = fs::symlink_metadata(&plan.destination) {
-        if !meta.is_dir() {
+        if !meta.is_dir() || is_link_or_file(&meta) {
             return Err(BtPublishError::DestinationExists(
                 plan.destination.to_string_lossy().into_owned(),
             ));
@@ -317,15 +317,33 @@ fn unsafe_ancestor(target: &Path, destination: &Path) -> Option<PathBuf> {
             break;
         }
         match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
-                return Some(path.to_path_buf());
-            }
-            Ok(meta) if !meta.is_dir() => return Some(path.to_path_buf()),
+            Ok(meta) if is_link_or_file(&meta) => return Some(path.to_path_buf()),
             _ => {}
         }
         current = path.parent();
     }
     None
+}
+
+/// A directory the publication must not write through: a file, a symlink, or —
+/// on Windows — any reparse point, which includes junctions that `is_symlink`
+/// does not report.
+fn is_link_or_file(meta: &fs::Metadata) -> bool {
+    if !meta.is_dir() {
+        return true;
+    }
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn rollback(published: &[PathBuf]) {
@@ -510,6 +528,31 @@ mod tests {
             Err(BtPublishError::Verify(_)) => {}
             other => panic!("tampered selection must not verify: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reparse_point_in_the_target_tree_refuses_the_publication() {
+        // A directory that is really a link would let the hard link escape the
+        // save directory. The plan must be refused before anything is linked.
+        let dir = tempfile::tempdir().unwrap();
+        let plan = plan(dir.path(), false, vec![("one/a.bin", 3)]);
+        fs::create_dir_all(plan.source_root.join("one")).unwrap();
+        fs::write(plan.source_root.join("one/a.bin"), b"abc").unwrap();
+        // The destination exists and holds a file where a directory is needed.
+        fs::create_dir_all(dir.path().join("sample")).unwrap();
+        fs::write(dir.path().join("sample/one"), b"not a directory").unwrap();
+        let stage = VerifiedStage {
+            plan: plan.clone(),
+            bytes: 3,
+            hashed_pieces: 1,
+        };
+        match publish_verified(&stage, |_| Ok(())) {
+            Err(BtPublishError::TargetTaken(path)) => {
+                assert!(path.ends_with("one"), "unexpected path {path}")
+            }
+            other => panic!("expected TargetTaken, got {other:?}"),
+        }
+        assert!(!dir.path().join("sample/one/a.bin").exists());
     }
 
     #[test]
