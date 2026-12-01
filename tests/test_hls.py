@@ -60,6 +60,8 @@ class Origin(BaseHTTPRequestHandler):
         data = extra if extra is not None else file.read_bytes()
         payload = not path.endswith(".m3u8")
         etag = '"' + hashlib.sha256(data).hexdigest() + '"'
+        if path in srv.weak_etags:
+            etag = "W/" + etag
         validator = self.headers.get("If-None-Match")
         authority = self.headers.get("Host")
         with srv.lock:
@@ -123,6 +125,7 @@ class HlsTests(unittest.TestCase):
         ]}), encoding="utf-8")
         self.origin = ThreadingHTTPServer(("127.0.0.1", 0), Origin)
         self.origin.responses = {}
+        self.origin.weak_etags = set()
         self.origin.gates = {}
         self.origin.requests = []
         self.origin.active = self.origin.biggest = 0
@@ -149,8 +152,7 @@ class HlsTests(unittest.TestCase):
 
     def start_service(self, *, fixture=True, tools=True, env=None, limits=()):
         command = [str(SERVICE), "--data-dir", str(self.root / "data"), "--policy", str(self.policy), *limits]
-        if tools:
-            command.extend(["--hls-tools-dir", str(TOOLS)])
+        command.extend(["--hls-tools-dir", str(TOOLS if tools else self.root / "missing-media-tools")])
         if fixture:
             command.append("--hls-fixture-loopback")
         self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -297,6 +299,50 @@ class HlsTests(unittest.TestCase):
         self.assertIn(("/ts/index0.ts", None), resumed)
         self.assertNotIn(("/ts/index1.ts", None), resumed)
         self.verify_playable(self.out / "video.mp4")
+
+    def test_weak_validator_forces_fresh_fragments(self):
+        self.start_service()
+        gate = threading.Event()
+        weak = "/ts/index0.ts"
+        self.origin.gates["/ts/index2.ts"] = gate
+        self.origin.weak_etags.add(weak)
+        url, preview = self.preview("/ts/index.m3u8")
+        task_id = self.submit(url, preview)["task"]["task_id"]
+        wait_for(lambda: self.api("hls/get", task_id=task_id)["progress"]["completed_parts"] == 2)
+        self.api("pause", task_id=task_id)
+        gate.set()
+        with self.origin.lock:
+            before = len(self.origin.requests)
+        self.api("resume", task_id=task_id)
+        self.task_state(task_id, "completed")
+        self.assertEqual([(weak, None)], [
+            request for request in self.origin.requests[before:] if request[0] == weak
+        ])
+        self.assertIn(("/ts/index1.ts", None), self.origin.requests[before:])
+
+    def test_new_init_map_requires_new_selection(self):
+        self.start_service()
+        gate = threading.Event()
+        self.origin.gates["/fmp4/index2.m4s"] = gate
+        url, preview = self.preview("/fmp4/index.m3u8")
+        task_id = self.submit(url, preview)["task"]["task_id"]
+        wait_for(lambda: self.api("hls/get", task_id=task_id)["progress"]["completed_parts"] >= 1)
+        self.api("pause", task_id=task_id)
+        original = (FIXTURE / "fmp4/index.m3u8").read_bytes()
+        self.origin.responses["/fmp4/index.m3u8"] = original.replace(b'URI="init.mp4"', b'URI="different-init.mp4"')
+        self.api("resume", task_id=task_id)
+        failed = self.task_state(task_id, "failed")
+        self.assertEqual("hls_source_changed", failed["error_code"])
+        self.assertEqual(0, failed["bytes_written"])
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_without_media_tools_plain_service_stays_available(self):
+        self.start_service(tools=False)
+        status, reply = post(self.port, "/api/hls/preview", {"url": self.url("/master.m3u8")})
+        self.assertEqual(409, status)
+        self.assertEqual("hls_engine_unavailable", reply["error"])
+        self.assertEqual([], self.api("list")["tasks"])
+        self.assertEqual([], self.origin.requests)
 
     def test_changed_remote_fragment_restarts_generation(self):
         self.start_service()
