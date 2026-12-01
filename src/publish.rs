@@ -306,6 +306,19 @@ pub struct PublishIntent {
 
 /// Test fault points for the publish windows. Debug builds only: a release
 /// service never exits from an environment variable.
+/// Test fault points, shared with the BitTorrent publication path.
+///
+/// Debug builds only: a release service never exits from an environment
+/// variable. `bt_plan_recorded` and `bt_file_linked` name the two BitTorrent
+/// windows (plan before link, and mid-loop of a multi-file publish).
+#[cfg(debug_assertions)]
+pub fn publish_fault_point(name: &str) {
+    fault_point(name)
+}
+
+#[cfg(not(debug_assertions))]
+pub fn publish_fault_point(_name: &str) {}
+
 #[cfg(debug_assertions)]
 fn fault_point(name: &str) {
     if std::env::var("DOWNLOADS_FAULT_POINT").as_deref() == Ok(name) {

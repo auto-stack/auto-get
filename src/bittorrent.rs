@@ -72,10 +72,11 @@ fn free_port() -> std::io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-fn random_secret() -> String {
+fn random_secret() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    let _ = getrandom::getrandom(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| format!("no randomness for the worker secret: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 impl Worker {
@@ -84,7 +85,11 @@ impl Worker {
         std::fs::create_dir_all(&spec.payload_dir)
             .map_err(|error| format!("staging not creatable: {error}"))?;
         let port = free_port().map_err(|error| format!("no loopback port: {error}"))?;
-        let secret = random_secret();
+        let secret = random_secret()?;
+        // A port that cannot be reserved fails the start: falling back to a
+        // shared default would let two workers collide.
+        let bt_port = free_port().map_err(|error| format!("no peer port: {error}"))?;
+        let dht_port = free_port().map_err(|error| format!("no DHT port: {error}"))?;
         let mut command = Command::new(&spec.engine);
         command
             .arg("--no-conf")
@@ -98,8 +103,8 @@ impl Worker {
             .arg("--enable-dht6=false")
             .arg("--bt-enable-lpd=false")
             .arg("--follow-torrent=false")
-            .arg(format!("--listen-port={}", free_port().unwrap_or(6881)))
-            .arg(format!("--dht-listen-port={}", free_port().unwrap_or(6882)))
+            .arg(format!("--listen-port={bt_port}"))
+            .arg(format!("--dht-listen-port={dht_port}"))
             .arg(format!("--bt-max-peers={}", spec.max_peers.max(1)))
             .arg(format!("--seed-time={}", spec.seed_time))
             .arg(format!("--bt-stop-timeout={}", spec.bt_stop_timeout))

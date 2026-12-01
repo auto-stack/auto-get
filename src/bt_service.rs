@@ -127,6 +127,11 @@ pub fn manifest_path(data_dir: &Path, task_id: &str) -> PathBuf {
     data_dir.join(META_DIR).join(format!("{task_id}.torrent"))
 }
 
+/// Same path, for modules that must clean up without a service instance.
+pub fn manifest_path_for(data_dir: &Path, task_id: &str) -> PathBuf {
+    manifest_path(data_dir, task_id)
+}
+
 fn fingerprint(info_hash: &str, dir: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"bittorrent\0");
@@ -338,12 +343,18 @@ impl DownloadService {
                 return Ok((parked, true));
             }
             None => {
+                // Hold the task in `resolving`: the scheduler only lists
+                // `queued`, so an activation cannot see a task whose manifest
+                // does not exist yet.
+                let resolving = self
+                    .store_lock()
+                    .begin_torrent_resolve(&task.task_id, task.version)?;
                 let svc = Arc::clone(self);
-                let task_id = task.task_id.clone();
+                let task_id = resolving.task_id.clone();
                 tokio::spawn(async move {
                     svc.fetch_magnet_metadata(task_id).await;
                 });
-                return Ok((task, true));
+                return Ok((resolving, true));
             }
         }
     }
@@ -354,12 +365,15 @@ impl DownloadService {
             Ok(Some(task)) => task,
             _ => return,
         };
+        if task.state != TaskState::Resolving {
+            return;
+        }
         let magnet = task.source_ref.clone();
         let engine = match self.bt.engine.clone() {
             Some(engine) => engine,
             None => return,
         };
-        let dir = self.data_dir.join(META_DIR).join(format!("{task_id}-fetch"));
+        let dir = self.fetch_dir(&task_id);
         let spec = WorkerSpec {
             engine,
             payload_dir: dir.clone(),
@@ -490,22 +504,37 @@ impl DownloadService {
     }
 
     /// Settle a task as failed without a running worker.
+    ///
+    /// Only a task that can still run is failed: a cancelled one stays
+    /// cancelled, and its staging is reclaimed separately.
     fn fail_task(&self, task_id: &str, code: &str, message: &str) {
         let Ok(Some(task)) = self.store_lock().get_task_internal(task_id) else {
             return;
         };
-        let _ = self.store_lock().transition_state(
-            task_id,
-            task.version,
-            TaskState::Failed,
-            0,
-            task.total_bytes,
-            None,
-            None,
-            Some(code),
-            Some(message),
-            Some("fail"),
-        );
+        let _ = self
+            .store_lock()
+            .fail_if_active(task_id, task.version, code, message);
+        self.reclaim_if_terminal(task_id);
+    }
+
+    /// Remove the side files of a task that can no longer run.
+    fn reclaim_if_terminal(&self, task_id: &str) {
+        let Ok(Some(task)) = self.store_lock().get_task_internal(task_id) else {
+            return;
+        };
+        if !task.state.is_terminal() {
+            return;
+        }
+        let _ = fs::remove_file(self.meta_file(task_id));
+        let _ = fs::remove_dir_all(self.fetch_dir(task_id));
+        if let Some(staging) = task.owned_torrent_staging() {
+            crate::bt_publish::remove_staging(&staging);
+        }
+    }
+
+    /// Where a magnet's transient metadata download lives.
+    pub fn fetch_dir(&self, task_id: &str) -> PathBuf {
+        self.data_dir.join(META_DIR).join(format!("{task_id}-fetch"))
     }
 
     /// One activation of a BitTorrent task: worker → verify → publish.
@@ -653,7 +682,15 @@ impl DownloadService {
                 // and the staged bytes cannot change underneath the check.
                 worker.shutdown().await;
                 if status.status == "complete" {
-                    self.finish_torrent(task, &meta, &selected, &status, &engine_dir, &destination_path)
+                    self.finish_torrent(
+                        task,
+                        &meta,
+                        &selected,
+                        &status,
+                        &engine_dir,
+                        &destination_path,
+                        control,
+                    )
                 } else {
                     let (code, message) = bittorrent::failure_code(&status);
                     EngineOutcome::Failed { code, message }
@@ -678,12 +715,21 @@ impl DownloadService {
         status: &bittorrent::WorkerStatus,
         engine_dir: &Path,
         destination: &Path,
+        control: &Arc<crate::engine::TransferControl>,
     ) -> EngineOutcome {
         {
+            // Progress updates advanced the stored version while this
+            // activation ran, so the transition is issued against the latest.
+            let latest = self
+                .store_lock()
+                .get_task_internal(&task.task_id)
+                .ok()
+                .flatten();
+            let version = latest.as_ref().map(|latest| latest.version).unwrap_or(task.version);
             let mut store = self.store_lock();
             if let Ok(next) = store.transition_state(
                 &task.task_id,
-                task.version,
+                version,
                 TaskState::Verifying,
                 status.completed,
                 Some(torrent::selected_total(meta, selected).unwrap_or(meta.total_length)),
@@ -695,6 +741,12 @@ impl DownloadService {
             ) {
                 task.version = next.version;
             }
+        }
+        // A cancel that arrived during the verify window wins over publication.
+        if control.is_canceled() {
+            bt_publish::remove_staging(&bt_publish::dir_root(destination, &task.task_id));
+            let _ = fs::remove_file(self.meta_file(&task.task_id));
+            return EngineOutcome::Canceled;
         }
         let staged = match bt_publish::verify_and_plan(meta, engine_dir, selected, destination) {
             Ok(staged) => staged,
@@ -710,12 +762,30 @@ impl DownloadService {
         let store = &self.store;
         let recorded = publish_verified_with_store(&staged, store, &task_id);
         let staging_root = bt_publish::dir_root(destination, &task.task_id);
-        bt_publish::remove_staging(&staging_root);
         match recorded {
-            Ok(total) => EngineOutcome::Completed {
-                bytes_written: total,
-                total_bytes: Some(total),
-            },
+            Ok(total) => {
+                // Only a successful publication discards the staged payload
+                // and settles the recorded plan.
+                let _ = store.lock().expect("store lock").clear_bt_publish_plan(&task_id);
+                bt_publish::remove_staging(&staging_root);
+                EngineOutcome::Completed {
+                    bytes_written: total,
+                    total_bytes: Some(total),
+                }
+            }
+            // The target is occupied by someone else's file: this task cannot
+            // succeed and its payload is no longer useful.
+            Err(error @ BtPublishError::DestinationExists(_))
+            | Err(error @ BtPublishError::TargetTaken(_)) => {
+                let _ = store.lock().expect("store lock").clear_bt_publish_plan(&task_id);
+                bt_publish::remove_staging(&staging_root);
+                EngineOutcome::Failed {
+                    code: error.code(),
+                    message: error.message(),
+                }
+            }
+            // Verification, IO or recording failures keep the verified stage so
+            // a retry can publish it without re-downloading.
             Err(error) => EngineOutcome::Failed {
                 code: error.code(),
                 message: error.message(),

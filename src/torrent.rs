@@ -429,7 +429,12 @@ fn validate_component(component: &str) -> Result<(), ()> {
     ) || upper
         .strip_prefix("COM")
         .or_else(|| upper.strip_prefix("LPT"))
-        .is_some_and(|suffix| matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
     {
         return Err(());
     }
@@ -481,9 +486,11 @@ fn percent_decode(raw: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
+            // Decode over bytes, never slices of `&str`: a multibyte character
+            // after `%` would otherwise be cut mid-codepoint and panic.
             b'%' if index + 2 < bytes.len() => {
-                let hex = &raw[index + 1..index + 3];
-                match u8::from_str_radix(hex, 16) {
+                let hex = [bytes[index + 1], bytes[index + 2]];
+                match decode_hex_pair(hex) {
                     Ok(value) => {
                         out.push(value);
                         index += 3;
@@ -505,6 +512,18 @@ fn percent_decode(raw: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_hex_pair(pair: [u8; 2]) -> Result<u8, ()> {
+    let digit = |byte: u8| -> Result<u8, ()> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err(()),
+        }
+    };
+    Ok(digit(pair[0])? * 16 + digit(pair[1])?)
 }
 
 /// 40 hex or 32 base32 characters → lowercase 40-hex.
@@ -962,6 +981,46 @@ mod tests {
             parse_magnet("https://example.org/x.torrent"),
             Err(MetaError::Rejected(_))
         ));
+    }
+
+    #[test]
+    fn percent_decoding_never_slices_mid_codepoint() {
+        // A `%` followed by a multibyte character must not panic; the decoder
+        // works on bytes, so the escape is simply not one.
+        for raw in [
+            "magnet:?xt=urn:btih:660CACC2C97E2882AE6DA406FF7BC5DABCDC4828&dn=%中",
+            "magnet:?dn=%€€&xt=urn:btih:660CACC2C97E2882AE6DA406FF7BC5DABCDC4828",
+            "magnet:?dn=%&xt=urn:btih:660CACC2C97E2882AE6DA406FF7BC5DABCDC4828",
+        ] {
+            // Any outcome is fine as long as the call returns rather than panics.
+            let _ = parse_magnet(raw);
+        }
+    }
+
+    #[test]
+    fn superscript_device_names_are_refused_like_lib_rs() {
+        for name in ["COM¹", "LPT²", "COM³"] {
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BValue::Bytes(b"n".to_vec()));
+            info.insert(b"piece length".to_vec(), BValue::Int(16 * 1024));
+            info.insert(b"pieces".to_vec(), BValue::Bytes(vec![0u8; 20]));
+            info.insert(
+                b"files".to_vec(),
+                BValue::List(vec![BValue::Dict(BTreeMap::from([
+                    (b"length".to_vec(), BValue::Int(16 * 1024)),
+                    (
+                        b"path".to_vec(),
+                        BValue::List(vec![BValue::Bytes(name.as_bytes().to_vec())]),
+                    ),
+                ]))]),
+            );
+            let mut top = BTreeMap::new();
+            top.insert(b"info".to_vec(), BValue::Dict(info));
+            assert!(
+                matches!(parse_torrent(&encode(&BValue::Dict(top))), Err(MetaError::Rejected(_))),
+                "{name} should be rejected"
+            );
+        }
     }
 
     #[test]

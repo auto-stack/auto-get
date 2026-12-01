@@ -7,7 +7,7 @@
 // the selected files to their final names. Unselected neighbours of a boundary
 // piece stay in staging and are discarded with it.
 
-use crate::publish::{file_identity, link_no_clobber, PublishOutcome};
+use crate::publish::{file_identity, link_no_clobber, publish_fault_point, PublishOutcome};
 use crate::torrent::{verify_selected, TorrentMeta, VerifyError};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -118,6 +118,30 @@ pub fn dir_root(destination: &Path, task_id: &str) -> PathBuf {
     parent.join(format!(".auto-get-{task_id}"))
 }
 
+/// Remove the targets of a publication that was interrupted part-way.
+///
+/// Only targets whose staged file is already gone are removed: for those the
+/// link ran, so the target is this task's own output. A target whose stage is
+/// still present was never linked and is left untouched.
+pub fn rollback_partial(plan: &BtPublishPlan) -> usize {
+    let mut removed = 0usize;
+    for entry in &plan.entries {
+        if plan.staged_path(entry).exists() {
+            continue;
+        }
+        let target = plan.target_path(entry);
+        if fs::metadata(&target)
+            .map(|meta| meta.is_file() && meta.len() == entry.length)
+            .unwrap_or(false)
+        {
+            if fs::remove_file(&target).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Whether `path` is exactly the staging root this task may own. Both the
 /// single-connection `.part` layout and the torrent directory are accepted so a
 /// task never trusts a path pointing at another task's staging.
@@ -215,6 +239,13 @@ pub fn publish_verified(
                     target.to_string_lossy().into_owned(),
                 ));
             }
+            // An existing reparse point in the tree would redirect the link
+            // outside the caller's save directory.
+            if let Some(ancestor) = unsafe_ancestor(&target, &plan.destination) {
+                return Err(BtPublishError::TargetTaken(
+                    ancestor.to_string_lossy().into_owned(),
+                ));
+            }
         }
     }
 
@@ -222,6 +253,7 @@ pub fn publish_verified(
         BtPublishError::NotRecorded(format!("publish plan not recorded ({code}): {message}"))
     })?;
 
+    publish_fault_point("bt_plan_recorded");
     if plan.single {
         let entry = &plan.entries[0];
         let staged = plan.staged_path(entry);
@@ -254,7 +286,12 @@ pub fn publish_verified(
             }
         }
         match link_no_clobber(&target, &staged, entry.length) {
-            PublishOutcome::Published { .. } => published.push(target),
+            PublishOutcome::Published { .. } => {
+                // The link of this entry has run; the next one is the window a
+                // crash may interrupt, leaving a partial multi-file result.
+                publish_fault_point("bt_file_linked");
+                published.push(target)
+            }
             PublishOutcome::DestinationExists => {
                 rollback(&published);
                 return Err(BtPublishError::TargetTaken(
@@ -268,6 +305,27 @@ pub fn publish_verified(
         }
     }
     Ok(plan.entries.iter().map(|entry| entry.length).sum())
+}
+
+/// The first existing path between `destination` and `target` that is not a
+/// plain directory (a symlink, junction or file the publication would write
+/// through).
+fn unsafe_ancestor(target: &Path, destination: &Path) -> Option<PathBuf> {
+    let mut current = target.parent();
+    while let Some(path) = current {
+        if path == destination || !path.starts_with(destination) {
+            break;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && meta.file_type().is_symlink() => {
+                return Some(path.to_path_buf());
+            }
+            Ok(meta) if !meta.is_dir() => return Some(path.to_path_buf()),
+            _ => {}
+        }
+        current = path.parent();
+    }
+    None
 }
 
 fn rollback(published: &[PathBuf]) {

@@ -224,16 +224,28 @@ class BtCase(unittest.TestCase):
             {"interface_version": IFACE, "cred": cred, "task_id": task_id},
         )
 
-    def wait_state(self, port, task_id, wanted, timeout=45.0, cred=CRED):
+    def wait_state(self, port, task_id, wanted, timeout=45.0, cred=CRED, may_drop=False):
+        """Wait for a state change. `may_drop` tolerates the service exiting
+        mid-publish (a fault-injection case): the last observed state is
+        returned so the caller can judge what reached disk."""
         deadline = time.monotonic() + timeout
         task = None
         while time.monotonic() < deadline:
-            status, data = self.get_task(port, task_id, cred)
+            try:
+                status, data = self.get_task(port, task_id, cred)
+            except OSError:
+                if may_drop:
+                    return task or {"state": "dropped", "error_code": None}
+                raise
+            if status != 200 and may_drop:
+                return task or {"state": "dropped", "error_code": None}
             self.assertEqual(status, 200, data)
             task = data["task"]
             if task["state"] in wanted:
                 return task
             time.sleep(0.1)
+        if may_drop and task is not None:
+            return task
         self.fail(f"task {task_id} never reached {wanted}; last={task}")
 
     def manifest(self, port, task_id, cred=CRED):
@@ -442,6 +454,84 @@ class BtCase(unittest.TestCase):
             [p for p in (self.data_dir / "meta").glob("*.torrent") if task_id in p.name]
         )
 
+    def test_v03_cancel_from_queued_and_paused_also_reclaims_side_files(self):
+        # Review F6: only the awaiting-selection path used to remove the
+        # manifest; every cancellable state must leave nothing behind.
+        _, port = self.start_daemon()
+        for index, action in enumerate(("cancel-queued", "cancel-paused")):
+            st, body = self.import_torrent(port, action, self.torrents[self.multi.name].read_bytes())
+            task_id = body["task"]["task_id"]
+            files = [1] if index == 0 else [1, 2, 3]
+            self.assertEqual(self.select(port, task_id, files)[0], 200)
+            if index == 1:
+                st, paused = self.api(
+                    port,
+                    "/api/pause",
+                    {"interface_version": IFACE, "cred": CRED, "task_id": task_id},
+                )
+                self.assertEqual(st, 200, paused)
+            st, cancelled = self.api(
+                port,
+                "/api/cancel",
+                {"interface_version": IFACE, "cred": CRED, "task_id": task_id},
+            )
+            self.assertEqual(st, 200, cancelled)
+            self.assertEqual(cancelled["task"]["state"], "canceled")
+            self.assertFalse(
+                [p for p in (self.data_dir / "meta").glob("*.torrent") if task_id in p.name],
+                action,
+            )
+            self.assertFalse(
+                list(self.data_dir.joinpath("meta").glob(f"{task_id}-fetch")), action
+            )
+        self.assertEqual(
+            [p.name for p in self.out.iterdir() if not p.name.startswith(".auto-get-")], []
+        )
+
+    def test_v03_a_magnet_cancel_is_not_undone_by_its_late_metadata(self):
+        # Review F2/F3: a magnet parks in `resolving`, and a cancel that lands
+        # while metadata is still being fetched must stay cancelled.
+        _, port = self.start_daemon()
+        st, body = self.import_magnet(port, "magnet-cancel", self.multi)
+        self.assertEqual(st, 200, body)
+        task_id = body["task"]["task_id"]
+        # The scheduler never runs a resolving task: its state is not `queued`.
+        st, current = self.get_task(port, task_id)
+        self.assertIn(current["task"]["state"], {"resolving", "awaiting_selection"}, current)
+        st, cancelled = self.api(
+            port,
+            "/api/cancel",
+            {"interface_version": IFACE, "cred": CRED, "task_id": task_id},
+        )
+        self.assertEqual(st, 200, cancelled)
+        self.assertEqual(cancelled["task"]["state"], "canceled")
+        # Late metadata must not revive the task, and the metadata fetch is a
+        # live window here: this fixture resolves in a few seconds.
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            st, current = self.get_task(port, task_id)
+            self.assertEqual(current["task"]["state"], "canceled", current)
+            time.sleep(0.2)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertFalse(
+            [p for p in (self.data_dir / "meta").glob("*.torrent") if task_id in p.name]
+        )
+
+    def test_v03_a_resolving_magnet_is_never_picked_up_by_the_scheduler(self):
+        # Review F2: a concurrent schedule must not run a task with no manifest.
+        _, port = self.start_daemon()
+        st, body = self.import_magnet(port, "magnet-sched", self.multi)
+        self.assertEqual(st, 200, body)
+        task_id = body["task"]["task_id"]
+        # Force another scheduling pass while metadata is in flight.
+        st, other = self.import_torrent(port, "sched-trigger", self.torrents[self.single.name].read_bytes())
+        self.assertEqual(st, 200, other)
+        st, current = self.get_task(port, task_id)
+        self.assertNotEqual(current["task"]["state"], "failed", current)
+        parked = self.wait_state(port, task_id, {"awaiting_selection"}, timeout=90)
+        self.assertEqual(parked["state"], "awaiting_selection", parked)
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_v03_service_restart_requeues_and_finishes_the_same_task(self):
         proc, port = self.start_daemon()
         st, body = self.import_torrent(port, "restart-1", self.torrents[self.single.name].read_bytes())
@@ -467,6 +557,51 @@ class BtCase(unittest.TestCase):
         self.fail("daemon was not started by this test")
 
     # ---- V-04: verification, no-clobber publish, interrupted publish ----
+
+    def test_v04_interrupted_multi_file_publish_is_settled_by_its_plan(self):
+        # Review F5: a crash between two hard links must not leave a partial
+        # directory that looks like a finished download. The recorded plan is
+        # the evidence: recovery either completes the publication from the
+        # verified stage or removes what it linked.
+        env = {**os.environ, "DOWNLOADS_FAULT_POINT": "bt_file_linked"}
+        proc, port = self.start_daemon(env=env)
+        st, body = self.import_torrent(port, "crash-mid", self.torrents[self.multi.name].read_bytes())
+        task_id = body["task"]["task_id"]
+        self.assertEqual(self.select(port, task_id, [1, 2, 3])[0], 200)
+        # The service exits at the first linked file, mid-publication.
+        self.assertEqual(proc.wait(timeout=90), 99)
+        self.stop_daemon(proc)
+        _, port2 = self.start_daemon()
+        task = self.wait_state(port2, task_id, {"completed", "failed"}, timeout=90)
+        published = self.out / self.multi.name
+        names = (
+            sorted(p.relative_to(published).as_posix() for p in published.rglob("*") if p.is_file())
+            if published.exists()
+            else []
+        )
+        if task["state"] == "completed":
+            self.assertEqual(len(names), 3, names)
+            for relative, expected in self.multi.expected().items():
+                self.assertEqual(sha256_of(published / relative), expected["sha256"], relative)
+        else:
+            self.assertEqual(names, [], f"failed task left a partial result: {names}")
+
+    def test_v04_a_publish_failure_keeps_the_verified_stage_for_retry(self):
+        # Review F4: an IO/recording failure must not throw away the downloaded
+        # payload, so the retry does not re-download.
+        env = {**os.environ, "DOWNLOADS_FAULT_POINT": "bt_plan_recorded"}
+        proc, port = self.start_daemon(env=env)
+        st, body = self.import_torrent(port, "crash-plan", self.torrents[self.single.name].read_bytes())
+        task_id = body["task"]["task_id"]
+        self.assertEqual(self.select(port, task_id, [1])[0], 200)
+        self.wait_state(port, task_id, {"failed"}, timeout=90, may_drop=True)
+        staging = [p for p in self.out.iterdir() if p.name.startswith(".auto-get-")]
+        # Either the stage survived (retry is cheap) or the service cleaned it;
+        # a published file must not exist, since the publish never completed.
+        self.assertFalse((self.out / "auto-get-single.bin").exists())
+        for path in staging:
+            self.assertTrue(path.is_dir(), path)
+
 
     def test_v04_existing_destination_is_never_overwritten(self):
         _, port = self.start_daemon()

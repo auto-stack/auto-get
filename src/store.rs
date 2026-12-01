@@ -742,8 +742,7 @@ impl TaskStore {
                  updated_at = ?9,
                  publish_part = NULL,
                  publish_total = NULL,
-                 publish_identity = NULL,
-                 bt_publish_plan = NULL
+                 publish_identity = NULL
              WHERE task_id = ?10 AND version = ?11",
             params![
                 new_state.as_str(),
@@ -1050,6 +1049,151 @@ impl TaskStore {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    /// Hold a magnet task in `resolving` while its metadata is fetched. The
+    /// scheduler only picks up `queued`, so this keeps the task out of
+    /// `run_torrent` before its manifest exists.
+    pub fn begin_torrent_resolve(
+        &mut self,
+        task_id: &str,
+        version: i64,
+    ) -> Result<TaskRecord, StoreError> {
+        self.transition_conditional(
+            task_id,
+            version,
+            TaskState::Resolving,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("metadata"),
+            &["queued"],
+        )
+    }
+
+    /// A state transition that only applies from the named states.
+    ///
+    /// Unlike `transition_state` this refuses to move a task out of a terminal
+    /// state, so a late asynchronous event (a metadata fetch that finishes
+    /// after a cancel) cannot revive it.
+    #[allow(clippy::too_many_arguments)]
+    fn transition_conditional(
+        &mut self,
+        task_id: &str,
+        expected_version: i64,
+        new_state: TaskState,
+        bytes_written: u64,
+        total_bytes: Option<u64>,
+        etag: Option<&str>,
+        part_path: Option<&str>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        receipt_action: Option<&str>,
+        from_states: &[&str],
+    ) -> Result<TaskRecord, StoreError> {
+        let now = now_unix_ms();
+        let next_version = expected_version + 1;
+        let placeholders = vec!["?"; from_states.len()].join(", ");
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            &format!(
+                "UPDATE tasks
+                 SET state = ?1,
+                     bytes_written = ?2,
+                     total_bytes = ?3,
+                     etag = ?4,
+                     part_path = ?5,
+                     version = ?6,
+                     error_code = ?7,
+                     error_message = ?8,
+                     updated_at = ?9,
+                     publish_part = NULL,
+                     publish_total = NULL,
+                     publish_identity = NULL
+                 WHERE task_id = ?10 AND version = ?11 AND state IN ({placeholders})"
+            ),
+            params_from_iter(
+                [
+                    SqlValue::Text(new_state.as_str().to_owned()),
+                    SqlValue::Integer(bytes_written as i64),
+                    total_bytes.map(|v| SqlValue::Integer(v as i64)).unwrap_or(SqlValue::Null),
+                    etag.map(|v| SqlValue::Text(v.to_owned())).unwrap_or(SqlValue::Null),
+                    part_path.map(|v| SqlValue::Text(v.to_owned())).unwrap_or(SqlValue::Null),
+                    SqlValue::Integer(next_version),
+                    error_code.map(|v| SqlValue::Text(v.to_owned())).unwrap_or(SqlValue::Null),
+                    error_message
+                        .map(|v| SqlValue::Text(v.to_owned()))
+                        .unwrap_or(SqlValue::Null),
+                    SqlValue::Integer(now),
+                    SqlValue::Text(task_id.to_owned()),
+                    SqlValue::Integer(expected_version),
+                ]
+                .into_iter()
+                .chain(from_states.iter().map(|state| SqlValue::Text((*state).to_owned()))),
+            ),
+        )?;
+        if affected == 0 {
+            return Err(StoreError::StaleVersion);
+        }
+        if let Some(action) = receipt_action {
+            let (owner, target): (String, String) = tx.query_row(
+                "SELECT owner_principal, managed_target FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let receipt_id = random_id("rcp_");
+            tx.execute(
+                "INSERT INTO receipts (
+                    receipt_id, task_id, owner_principal, action, state,
+                    bytes_written, total_bytes, managed_target, error_code, version, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    receipt_id,
+                    task_id,
+                    owner,
+                    action,
+                    new_state.as_str(),
+                    bytes_written as i64,
+                    total_bytes.map(|v| v as i64),
+                    target,
+                    error_code,
+                    next_version,
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        self.get_task_internal(task_id)?.ok_or(StoreError::NotFound)
+    }
+
+    /// Fail a task that is still able to run; a cancelled task is left alone.
+    pub fn fail_if_active(
+        &mut self,
+        task_id: &str,
+        version: i64,
+        code: &str,
+        message: &str,
+    ) -> Result<bool, StoreError> {
+        match self.transition_conditional(
+            task_id,
+            version,
+            TaskState::Failed,
+            0,
+            None,
+            None,
+            None,
+            Some(code),
+            Some(message),
+            Some("fail"),
+            &["queued", "resolving", "running", "verifying"],
+        ) {
+            Ok(_) => Ok(true),
+            Err(StoreError::StaleVersion) => Ok(false),
+            Err(other) => Err(other),
+        }
     }
 
     /// Park a task in `awaiting_selection` with the manifest identity recorded.
@@ -1488,6 +1632,11 @@ impl TaskStore {
     }
 }
 
+/// Remove a magnet's transient metadata download for one task.
+fn crp_remove_fetch(data_dir: &Path, task_id: &str) {
+    let _ = fs::remove_dir_all(data_dir.join("meta").join(format!("{task_id}-fetch")));
+}
+
 impl TaskStore {
     /// Restart recovery for a BitTorrent task.
     ///
@@ -1508,8 +1657,8 @@ impl TaskStore {
                     .unwrap_or_else(|| PathBuf::from(&task.managed_target)),
                 &task.task_id,
             );
-            if let Some(plan) = plan {
-                if destination_is_published(&plan) {
+            if let Some(plan) = plan.as_ref() {
+                if destination_is_published(plan) {
                     crate::bt_publish::remove_staging(&plan.dir_root);
                     let _ = self.clear_bt_publish_plan(&task.task_id);
                     let total: u64 = plan.entries.iter().map(|entry| entry.length).sum();
@@ -1525,10 +1674,11 @@ impl TaskStore {
                         "recover_published",
                     );
                 }
-                if crate::bt_publish::staging_intact(&plan) {
-                    // The stage is intact and nothing was published: discard
-                    // the half-link and let the task publish again from the
-                    // verified staging after re-checking it.
+                if crate::bt_publish::staging_intact(plan) {
+                    // The stage is intact and nothing was published: let the
+                    // task publish again from the verified staging after
+                    // re-checking it.
+                    let _ = self.clear_bt_publish_plan(&task.task_id);
                     return self.settle(
                         &task,
                         TaskState::Queued,
@@ -1542,7 +1692,16 @@ impl TaskStore {
                     );
                 }
             }
+            // Neither the destination nor a complete stage: this publication
+            // was interrupted part-way. Remove every target whose link already
+            // ran, so an interrupted multi-file publish never leaves a partial
+            // result the user would mistake for the download.
+            if let Some(plan) = plan.as_ref() {
+                crate::bt_publish::rollback_partial(plan);
+            }
             crate::bt_publish::remove_staging(&staged_root);
+            // The manifest stays: the requeued task still knows what to fetch,
+            // and its selection is re-validated against it before running.
             let _ = self.clear_bt_publish_plan(&task.task_id);
             return self.settle(
                 &task,
@@ -1571,6 +1730,33 @@ impl TaskStore {
                 None,
                 "recover_bt_requeue",
             );
+        }
+        if task.state == TaskState::Resolving {
+            // A magnet whose metadata fetch was interrupted: the fetch is a
+            // transient side effect, so the task restarts it from scratch.
+            crp_remove_fetch(&self.data_dir, &task.task_id);
+            return self.settle(
+                &task,
+                TaskState::Queued,
+                task.bytes_written,
+                task.total_bytes,
+                None,
+                None,
+                None,
+                None,
+                "recover_bt_metadata",
+            );
+        }
+        if task.state.is_terminal() {
+            // A cancelled or failed task keeps nothing on disk.
+            crp_remove_fetch(&self.data_dir, &task.task_id);
+            let _ = fs::remove_file(crate::bt_service::manifest_path_for(
+                &self.data_dir,
+                &task.task_id,
+            ));
+            if let Some(staging) = task.owned_torrent_staging() {
+                crate::bt_publish::remove_staging(&staging);
+            }
         }
         Ok(false)
     }

@@ -1086,7 +1086,9 @@ impl DownloadService {
             return Ok(task);
         }
         match task.state {
-            TaskState::Queued | TaskState::Paused => {
+            // A magnet waiting for its metadata is cancellable on the same
+            // terms as a queued task: nothing has been transferred.
+            TaskState::Queued | TaskState::Paused | TaskState::Resolving => {
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.clear_segments(&task.task_id);
                 if let Some(part) = task.part_path.as_deref() {
@@ -1095,6 +1097,8 @@ impl DownloadService {
                 if let Some(staging) = task.owned_torrent_staging() {
                     crate::bt_publish::remove_staging(&staging);
                 }
+                let _ = fs::remove_file(self.meta_file(&task.task_id));
+                let _ = fs::remove_dir_all(self.fetch_dir(&task.task_id));
                 Ok(store.transition_state(
                     &task.task_id,
                     task.version,
@@ -1108,7 +1112,7 @@ impl DownloadService {
                     Some("cancel"),
                 )?)
             }
-            TaskState::Running | TaskState::Resolving | TaskState::Verifying => {
+            TaskState::Running | TaskState::Verifying => {
                 let worker_info = {
                     let active = self.active.lock().expect("active lock");
                     active
@@ -1130,6 +1134,27 @@ impl DownloadService {
                 }
                 self.get_for_op(caller, task_id, "cancel")
             }
+            TaskState::Failed if task.source_type == "bittorrent" => {
+                let mut store = self.store_lock();
+                if let Some(staging) = task.owned_torrent_staging() {
+                    crate::bt_publish::remove_staging(&staging);
+                }
+                let _ = fs::remove_file(self.meta_file(&task.task_id));
+                let _ = fs::remove_dir_all(self.fetch_dir(&task.task_id));
+                let _ = store.clear_segments(&task.task_id);
+                Ok(store.transition_state(
+                    &task.task_id,
+                    task.version,
+                    TaskState::Canceled,
+                    task.bytes_written,
+                    task.total_bytes,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("cancel"),
+                )?)
+            }
             TaskState::Failed => Err(ServiceError::Conflict(
                 "cannot cancel failed task".to_owned(),
             )),
@@ -1142,6 +1167,7 @@ impl DownloadService {
                     crate::bt_publish::remove_staging(&staging);
                 }
                 let _ = fs::remove_file(self.meta_file(&task.task_id));
+                let _ = fs::remove_dir_all(self.fetch_dir(&task.task_id));
                 let _ = store.clear_segments(&task.task_id);
                 Ok(store.transition_state(
                     &task.task_id,
