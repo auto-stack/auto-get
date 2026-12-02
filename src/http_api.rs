@@ -114,6 +114,11 @@ fn parse_request_headers(
                 REQUEST_HEADER_ALLOWLIST.join(", ")
             )));
         }
+        if reqwest::header::HeaderValue::from_str(&value).is_err() {
+            return Err(ServiceError::InvalidRequest(format!(
+                "header '{lower}' carries an invalid header value"
+            )));
+        }
         parsed.push((lower, value));
     }
     Ok(parsed)

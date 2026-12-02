@@ -1228,6 +1228,9 @@ class RequestHeaderTests(ServiceTestCase):
             self.assertEqual(st, 400, refused)
             self.assertEqual(refused["error"], "invalid_request")
             self.assertIn(name.lower(), refused["message"])
+        st, bad_val = self.submit(port, "req-bad-val", {"Cookie": "a=1\r\nX-Injected: 1"})
+        self.assertEqual(st, 400, bad_val)
+        self.assertEqual(bad_val["error"], "invalid_request")
         st, listing = self.api(
             port, "/api/list", {"interface_version": IFACE, "cred": CRED_A}
         )

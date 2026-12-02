@@ -1188,9 +1188,13 @@ impl DownloadService {
     ) -> Result<TaskRecord, ServiceError> {
         let task = self.get_for_op(caller, task_id, "cancel")?;
         if task.state == TaskState::Completed || task.state == TaskState::Canceled {
+            self.request_headers
+                .lock()
+                .expect("request headers lock")
+                .remove(&task.task_id);
             return Ok(task);
         }
-        match task.state {
+        let result = match task.state {
             // A magnet waiting for its metadata is cancellable on the same
             // terms as a queued task: nothing has been transferred.
             TaskState::Queued | TaskState::Paused | TaskState::Resolving => {
@@ -1293,7 +1297,16 @@ impl DownloadService {
                 )?)
             }
             TaskState::Completed | TaskState::Canceled => Ok(task),
+        };
+        if let Ok(ref record) = result {
+            if matches!(record.state, TaskState::Completed | TaskState::Canceled) {
+                self.request_headers
+                    .lock()
+                    .expect("request headers lock")
+                    .remove(&record.task_id);
+            }
         }
+        result
     }
 
     pub fn retry(
@@ -1632,5 +1645,67 @@ mod handoff_defaults_tests {
         assert_eq!(inner.handoff_ttl_ms, DEFAULT_HANDOFF_TTL_MS);
         inner.set_handoff_ttl_ms(-5);
         assert_eq!(inner.handoff_ttl_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn canceling_a_paused_or_queued_task_drops_in_memory_request_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::open(&dir.path().join("tasks.db")).unwrap();
+        let target_dir = dir.path().join("out");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_dir = std::fs::canonicalize(&target_dir).unwrap();
+        let policy = dir.path().join("policy.json");
+        std::fs::write(&policy, br#"{"entries":[]}"#).unwrap();
+        let service = DownloadService::new(store, PolicyLoader::new(policy), 1, 1).unwrap();
+        let caller = AuthorizedCaller {
+            principal: "auto-scape".to_owned(),
+            source_app_id: "auto-scape".to_owned(),
+            global_operations: Vec::new(),
+            dir_scopes: vec![target_dir.clone()],
+        };
+        let (task, created) = service
+            .submit(
+                &caller,
+                SubmitParams {
+                    request_id: "req-cancel-hdr".to_owned(),
+                    url: "http://127.0.0.1:9/file.bin".to_owned(),
+                    destination: target_dir.join("file.bin"),
+                    checksum: None,
+                    headers: vec![("cookie".to_owned(), "session=secret".to_owned())],
+                },
+            )
+            .unwrap();
+        assert!(created);
+        // Move directly to Paused so cancel() hits the non-running branch.
+        {
+            let mut store = service.store.lock().unwrap();
+            let _ = store.transition_state(
+                &task.task_id,
+                task.version,
+                TaskState::Paused,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("pause"),
+            );
+        }
+        assert!(service
+            .request_headers
+            .lock()
+            .unwrap()
+            .contains_key(&task.task_id));
+        let canceled = service.cancel(&caller, &task.task_id).await.unwrap();
+        assert_eq!(canceled.state, TaskState::Canceled);
+        assert!(
+            !service
+                .request_headers
+                .lock()
+                .unwrap()
+                .contains_key(&task.task_id),
+            "canceling a paused task must drop its in-memory request headers"
+        );
     }
 }
