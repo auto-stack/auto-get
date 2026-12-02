@@ -83,6 +83,40 @@ struct Envelope {
     target_dir: Option<String>,
     revision: Option<String>,
     selection: Option<usize>,
+    /// Extra request headers for `submit`; see [`parse_request_headers`].
+    #[serde(default)]
+    headers: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// The request headers a caller may send with a download. Only these are
+/// accepted: anything else is refused, so a caller cannot redirect the fetch
+/// or rewrite what the server sees of the transfer itself.
+const REQUEST_HEADER_ALLOWLIST: &[&str] = &[
+    "cookie",
+    "referer",
+    "user-agent",
+    "accept",
+    "accept-language",
+];
+
+fn parse_request_headers(
+    headers: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<Vec<(String, String)>, ServiceError> {
+    let Some(headers) = headers else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if !REQUEST_HEADER_ALLOWLIST.contains(&lower.as_str()) {
+            return Err(ServiceError::InvalidRequest(format!(
+                "header '{lower}' is not accepted; allowed: {}",
+                REQUEST_HEADER_ALLOWLIST.join(", ")
+            )));
+        }
+        parsed.push((lower, value));
+    }
+    Ok(parsed)
 }
 
 fn parse_scope(scope: Option<&str>) -> Result<bool, ServiceError> {
@@ -364,6 +398,10 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
                     json!({"error": "invalid_request", "message": "request_id, url, and target are required"}),
                 );
             };
+            let headers = match parse_request_headers(env.headers) {
+                Ok(headers) => headers,
+                Err(e) => return map_error(e),
+            };
             match service.submit(
                 &caller,
                 SubmitParams {
@@ -371,6 +409,7 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
                     url,
                     destination: PathBuf::from(target),
                     checksum,
+                    headers,
                 },
             ) {
                 Ok((task, created)) => (200, json!({"ok": true, "created": created, "task": task})),

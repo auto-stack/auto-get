@@ -82,6 +82,8 @@ pub struct SubmitParams {
     pub url: String,
     pub destination: PathBuf,
     pub checksum: Option<ExpectedChecksum>,
+    /// Request headers the caller vouched for, sent with every attempt.
+    pub headers: Vec<(String, String)>,
 }
 
 pub struct DownloadService {
@@ -91,6 +93,9 @@ pub struct DownloadService {
     max_global: usize,
     max_per_origin: usize,
     active: Mutex<HashMap<String, ActiveWorker>>,
+    /// Per-task request headers. They hold cookies, so they stay in memory:
+    /// a task resumed after a service restart runs without them.
+    request_headers: Mutex<HashMap<String, Vec<(String, String)>>>,
     limits: TransferLimits,
     pub(crate) budget: Arc<OriginBudget>,
     pub(crate) hls: Option<crate::hls_service::Config>,
@@ -189,6 +194,7 @@ impl DownloadService {
             max_global: max_global.max(1),
             max_per_origin: max_per_origin.max(1),
             active: Mutex::new(HashMap::new()),
+            request_headers: Mutex::new(HashMap::new()),
             limits,
             budget,
             handoff_ttl_ms: DEFAULT_HANDOFF_TTL_MS,
@@ -197,6 +203,35 @@ impl DownloadService {
             data_dir,
         });
         Ok(svc)
+    }
+
+    /// The service's client, or one that also sends the task's request headers
+    /// on every request it makes: the plain fetch, the range probe and each
+    /// segment. Built with the default builder, like the service's own.
+    fn transfer_client(&self, task_id: &str) -> reqwest::Client {
+        let headers = self
+            .request_headers
+            .lock()
+            .expect("request headers lock")
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default();
+        if headers.is_empty() {
+            return self.client.clone();
+        }
+        let mut defaults = reqwest::header::HeaderMap::new();
+        for (name, value) in &headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                defaults.append(name, value);
+            }
+        }
+        reqwest::Client::builder()
+            .default_headers(defaults)
+            .build()
+            .unwrap_or_else(|_| self.client.clone())
     }
 
     pub(crate) fn active_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, ActiveWorker>> {
@@ -294,6 +329,14 @@ impl DownloadService {
         } else {
             self.execute(&mut task, &control).await
         };
+
+        // A finished transfer never fetches again: its cookies go with it.
+        if matches!(outcome, EngineOutcome::Completed { .. } | EngineOutcome::Canceled) {
+            self.request_headers
+                .lock()
+                .expect("request headers lock")
+                .remove(&task.task_id);
+        }
 
         {
             let mut store = self.store.lock().expect("store lock");
@@ -500,7 +543,7 @@ impl DownloadService {
         let task_id = task.task_id.clone();
         let total = set.total;
         let outcome = segments::run_segmented(
-            &self.client,
+            &self.transfer_client(&task.task_id),
             &source,
             &set,
             expected.as_ref(),
@@ -619,7 +662,7 @@ impl DownloadService {
         };
         let permits = Arc::new(Semaphore::new(self.limits.max_segments));
         match segments::probe(
-            &self.client,
+            &self.transfer_client(&task.task_id),
             source,
             Some(etag.as_str()),
             &permits,
@@ -670,8 +713,15 @@ impl DownloadService {
         deadline: Instant,
     ) -> Planned {
         let permits = Arc::new(Semaphore::new(self.limits.max_segments));
-        let probe =
-            segments::probe(&self.client, source, None, &permits, &self.budget, deadline).await;
+        let probe = segments::probe(
+            &self.transfer_client(&task.task_id),
+            source,
+            None,
+            &permits,
+            &self.budget,
+            deadline,
+        )
+        .await;
         let Probe::Range(identity) = probe else {
             return match probe {
                 Probe::Failed(code) => Planned::Failed {
@@ -840,7 +890,7 @@ impl DownloadService {
                 })
         };
         run_resumable_download(
-            &self.client,
+            &self.transfer_client(&task.task_id),
             source,
             destination,
             ResumeInput {
@@ -911,6 +961,12 @@ impl DownloadService {
             })?
         };
         if created {
+            if !params.headers.is_empty() {
+                self.request_headers
+                    .lock()
+                    .expect("request headers lock")
+                    .insert(task.task_id.clone(), params.headers);
+            }
             self.schedule_pending();
         }
         let latest = self

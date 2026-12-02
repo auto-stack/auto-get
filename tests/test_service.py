@@ -1139,6 +1139,100 @@ class RangeOriginHandler(BaseHTTPRequestHandler):
             record["dropped"] = True
 
 
+
+class CookieOriginHandler(BaseHTTPRequestHandler):
+    """Serves the file only to a request that carries the member cookie."""
+
+    protocol_version = "HTTP/1.1"
+    body = b"member-only-bytes-0123456789"
+
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.seen.append({k.lower(): v for k, v in self.headers.items()})
+        allowed = self.headers.get("Cookie") == "session=ticket-1"
+        payload = self.body if allowed else b""
+        self.send_response(200 if allowed else 403)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+        self.wfile.flush()
+
+
+class RequestHeaderTests(ServiceTestCase):
+    def start_cookie_origin(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CookieOriginHandler)
+        server.lock = threading.Lock()
+        server.seen = []
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def submit(self, port, request_id, headers):
+        return self.api(
+            port,
+            "/api/submit",
+            {
+                "interface_version": IFACE,
+                "cred": CRED_A,
+                "request_id": request_id,
+                "url": f"{self.origin_url}/member.bin",
+                "target": str(self.allowed_a / "member.bin"),
+                "headers": headers,
+            },
+        )
+
+    def test_request_headers_reach_the_origin(self):
+        origin = self.start_cookie_origin()
+        self.origin_url = f"http://127.0.0.1:{origin.server_port}"
+        _, port = self.start_daemon()
+        st, submitted = self.submit(
+            port,
+            "req-cookie",
+            {"Cookie": "session=ticket-1", "Referer": "http://127.0.0.1/page", "User-Agent": "AutoScape-test"},
+        )
+        self.assertEqual(st, 200, submitted)
+        task = self.wait_state(port, CRED_A, submitted["task"]["task_id"], {"completed"})
+        self.assertEqual(task["state"], "completed")
+        with open(self.allowed_a / "member.bin", "rb") as handle:
+            self.assertEqual(handle.read(), CookieOriginHandler.body)
+        self.assertTrue(origin.seen, "the service fetched the file itself")
+        for request in origin.seen:
+            self.assertEqual(request.get("cookie"), "session=ticket-1")
+            self.assertEqual(request.get("referer"), "http://127.0.0.1/page")
+            self.assertEqual(request.get("user-agent"), "AutoScape-test")
+
+    def test_request_without_the_cookie_fails_by_name(self):
+        origin = self.start_cookie_origin()
+        self.origin_url = f"http://127.0.0.1:{origin.server_port}"
+        _, port = self.start_daemon()
+        st, submitted = self.submit(port, "req-anon", {})
+        self.assertEqual(st, 200, submitted)
+        task = self.wait_state(port, CRED_A, submitted["task"]["task_id"], {"failed"})
+        self.assertEqual(task["state"], "failed")
+        self.assertFalse((self.allowed_a / "member.bin").exists())
+        self.assertTrue(all("cookie" not in request for request in origin.seen))
+
+    def test_headers_outside_the_allowlist_are_refused(self):
+        _, port = self.start_daemon()
+        for name in ("Host", "Range", "X-Forwarded-For"):
+            st, refused = self.submit(port, f"req-{name}", {name: "elsewhere"})
+            self.assertEqual(st, 400, refused)
+            self.assertEqual(refused["error"], "invalid_request")
+            self.assertIn(name.lower(), refused["message"])
+        st, listing = self.api(
+            port, "/api/list", {"interface_version": IFACE, "cred": CRED_A}
+        )
+        self.assertEqual(listing["tasks"], [])
+
 class SegmentedTests(ServiceTestCase):
     def start_origin(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), RangeOriginHandler)
