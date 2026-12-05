@@ -1,35 +1,6 @@
 // fp_download_list.at — Embeddable download task list (compact cards & queue table).
 use fp_download_progress: FpDownloadProgress
-
-type FpTaskView {
-    task_id str
-    file_name str
-    source_app_id str
-    source_app_name str
-    host_domain str
-    save_dir str
-    managed_target str
-    state str
-    state_label str
-    bytes_written int
-    total_bytes int
-    progress_pct int
-    indeterminate bool
-    size_label str
-    speed_label str
-    eta_label str
-    version int
-    error_code str
-    error_message str
-    can_pause bool
-    can_resume bool
-    can_cancel bool
-    can_retry bool
-    can_open_dir bool
-    primary_action str
-    primary_label str
-    action_payload str
-}
+use back.api: FpTaskView
 
 widget FpDownloadList (items: []FpTaskView, selected_id: str, loading: bool, error_msg: str, empty_msg: str, compact: bool, show_source: bool, on_select: msg, on_action: msg, on_retry_connect: msg) {
     msg {

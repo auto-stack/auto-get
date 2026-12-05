@@ -1,8 +1,7 @@
 // downloads_store.at — State store for Standalone Download Center.
 use back.api: dc_health, dc_snapshot, dc_submit, dc_submit_checked, dc_action, dc_open_dir
 use back.api: dc_torrent_import, dc_torrent_manifest, dc_torrent_select
-use back.api: dc_hls_preview, dc_hls_confirm, dc_hls_progress
-use components.fp_download_list: FpTaskView
+use back.api: dc_hls_preview, dc_hls_confirm, dc_hls_progress, FpTaskView
 
 type SourceNavItem {
     app_id str
@@ -10,24 +9,6 @@ type SourceNavItem {
     icon_name str
     total_count int
     active_count int
-}
-
-fn to_obj(raw str) {
-    let probe str = "" + raw
-    if probe == "[object Object]" {
-        return raw
-    }
-    var s str = raw
-    try {
-        let v = json.parse(raw)
-        let txt str = "" + v
-        if txt != "[object Object]" && (txt.substr(0, 1) == "{" || txt.substr(0, 1) == "[") {
-            s = txt
-        } else {
-            return v
-        }
-    } catch { }
-    return json.parse(s)
 }
 
 fn app_display_name(app_id str) str {
@@ -203,7 +184,7 @@ fn path_basename(p str) str {
     }
     var i int = p.len() - 1
     while i >= 0 {
-        let c str = p.substr(i, 1)
+        let c Str = p.substr(i, 1)
         if c == "/" || c == "\\" {
             return p.substr(i + 1, p.len() - i - 1)
         }
@@ -218,7 +199,7 @@ fn path_parent(p str) str {
     }
     var i int = p.len() - 1
     while i >= 0 {
-        let c str = p.substr(i, 1)
+        let c Str = p.substr(i, 1)
         if c == "/" || c == "\\" {
             return p.substr(0, i)
         }
@@ -258,7 +239,7 @@ fn source_host_of(sref str, stype str) str {
 }
 
 fn url_host(u str) str {
-    var rest str = u
+    var rest Str = u
     var p int = str_find(rest, "://")
     if p >= 0 {
         rest = rest.substr(p + 3, rest.len() - p - 3)
@@ -287,6 +268,36 @@ type HlsChoice {
 }
 
 store DownloadsStore {
+    msg {
+        Init,
+        Refresh,
+        RetryConnect,
+        SelectApp(str),
+        SelectStatus(str),
+        SetSearch(str),
+        LoadMore,
+        SelectTask(str),
+        OpenNewDialog,
+        CloseNewDialog,
+        EditNewUrl(str),
+        EditNewFilename(str),
+        EditNewChecksumValue(str),
+        PickChecksumAlgo(str),
+        PickImportKind(str),
+        EditTorrentPath(str),
+        EditMagnet(str),
+        TogglePick(int),
+        ConfirmPick,
+        OpenPick(str),
+        ClosePick,
+        PreviewHls,
+        ChooseHls(int),
+        SubmitNew,
+        RunAction(str),
+        ApplySnapshot(str, int, bool),
+        SyncSelection,
+    }
+
     model {
         var active_app str = "all"
         var status_tab str = "all"
@@ -382,8 +393,11 @@ store DownloadsStore {
             .loading = true
             var healthy bool = false
             try {
-                let h_doc = to_obj(dc_health())
-                if h_doc.status == "ok" && h_doc.interface == "downloads.fpack/1" {
+                let h_doc_raw = dc_health().await
+                let h_doc = json.parse(h_doc_raw)
+                let h_status str = h_doc.status ?? ""
+                let h_iface str = h_doc.interface ?? ""
+                if h_status == "ok" && h_iface == "downloads.fpack/1" {
                     healthy = true
                 }
             } catch { }
@@ -396,7 +410,7 @@ store DownloadsStore {
                 .error_msg = ""
                 let epoch int = .view_epoch
                 var raw str = ""
-                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
                 .ApplySnapshot(raw, epoch, false)
             }
         }
@@ -406,7 +420,7 @@ store DownloadsStore {
                 .tick_count = .tick_count + 1
                 let epoch int = .view_epoch
                 var raw str = ""
-                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
                 .ApplySnapshot(raw, epoch, false)
             }
         }
@@ -416,8 +430,11 @@ store DownloadsStore {
             .error_msg = ""
             var healthy bool = false
             try {
-                let h_doc = to_obj(dc_health())
-                if h_doc.status == "ok" && h_doc.interface == "downloads.fpack/1" {
+                let h_doc_raw = dc_health().await
+                let h_doc = json.parse(h_doc_raw)
+                let h_status str = h_doc.status ?? ""
+                let h_iface str = h_doc.interface ?? ""
+                if h_status == "ok" && h_iface == "downloads.fpack/1" {
                     healthy = true
                 }
             } catch { }
@@ -429,7 +446,7 @@ store DownloadsStore {
                 .connected = true
                 let epoch int = .view_epoch
                 var raw str = ""
-                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
                 .ApplySnapshot(raw, epoch, false)
             }
         }
@@ -442,7 +459,7 @@ store DownloadsStore {
             .loading = true
             let epoch int = .view_epoch
             var raw str = ""
-            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
             .ApplySnapshot(raw, epoch, false)
         }
 
@@ -454,7 +471,7 @@ store DownloadsStore {
             .loading = true
             let epoch int = .view_epoch
             var raw str = ""
-            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
             .ApplySnapshot(raw, epoch, false)
         }
 
@@ -465,14 +482,14 @@ store DownloadsStore {
             .view_epoch = .view_epoch + 1
             let epoch int = .view_epoch
             var raw str = ""
-            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit) } catch { raw = "" }
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
             .ApplySnapshot(raw, epoch, false)
         }
 
         .LoadMore -> {
             if .next_cursor > 0 {
                 let epoch int = .view_epoch
-                let raw = dc_snapshot(.active_app, .status_tab, .search_query, .next_cursor, .limit)
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, .next_cursor, .limit).await
                 .ApplySnapshot(raw, epoch, true)
             }
         }
@@ -485,7 +502,8 @@ store DownloadsStore {
         .OpenNewDialog -> {
             .hls_available = false
             try {
-                let health = to_obj(dc_health())
+                let health_raw = dc_health().await
+                let health = json.parse(health_raw)
                 .hls_available = health.capabilities.hls.protocol == "autoget.hls/1"
             } catch { }
             if !.hls_available && .new_kind == "hls" {
@@ -563,7 +581,7 @@ store DownloadsStore {
                     checked = !checked
                 }
                 if checked {
-                    parts.push("" + row.index)
+                    parts.push(`${row.index}`)
                 }
             }
             var csv str = ""
@@ -580,15 +598,17 @@ store DownloadsStore {
             if .pick_task_id == "" {
                 return
             }
-            let res_raw = dc_torrent_select(.pick_task_id, .pick_selected_csv)
+            let res_raw = dc_torrent_select(.pick_task_id, .pick_selected_csv).await
             var ok bool = false
             var err_txt str = "提交文件选择失败"
             try {
-                let d = to_obj(res_raw)
-                if d.ok == true {
+                let d = json.parse(res_raw)
+                let is_ok bool = d.ok ?? false
+                if is_ok {
                     ok = true
                 } else {
-                    try { err_txt = "" + d.message } catch { }
+                    let msg str = d.message ?? ""
+                    if msg != "" { err_txt = msg }
                 }
             } catch { }
             if ok {
@@ -597,7 +617,7 @@ store DownloadsStore {
                 .pick_selected_csv = ""
                 .pick_error = ""
                 let epoch int = .view_epoch
-                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit)
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await
                 .ApplySnapshot(raw, epoch, false)
             } else {
                 .pick_error = err_txt
@@ -610,11 +630,12 @@ store DownloadsStore {
             .pick_error = ""
             .pick_files = []
             .pick_selected_csv = ""
-            let res_raw = dc_torrent_manifest(task_id)
+            let res_raw = dc_torrent_manifest(task_id).await
             var ok bool = false
             try {
-                let d = to_obj(res_raw)
-                if d.ok == true {
+                let d = json.parse(res_raw)
+                let is_ok bool = d.ok ?? false
+                if is_ok {
                     ok = true
                     .pick_info_hash = "" + d.manifest.info_hash
                     .pick_name = "" + d.manifest.name
@@ -633,7 +654,7 @@ store DownloadsStore {
                         if all_csv != "" {
                             all_csv = all_csv + ","
                         }
-                        all_csv = all_csv + "" + idx
+                        all_csv = `${all_csv}${idx}`
                     }
                     .pick_files = rows
                     .pick_selected_csv = all_csv
@@ -659,8 +680,10 @@ store DownloadsStore {
             .hls_selected = 0
             .new_error = ""
             try {
-                let doc = to_obj(dc_hls_preview(.new_url))
-                if doc.ok == true {
+                let doc_raw = dc_hls_preview(.new_url).await
+                let doc = json.parse(doc_raw)
+                let is_ok bool = doc.ok ?? false
+                if is_ok {
                     for choice in doc.preview.choices {
                         var label str = "" + choice.label
                         if label == "Source quality" { label = "源清晰度" }
@@ -674,7 +697,8 @@ store DownloadsStore {
                     .hls_revision = "" + doc.preview.revision
                     .hls_request_id = "" + doc.preview.request_id
                 } else {
-                    .new_error = "" + doc.message
+                    let msg str = doc.message ?? ""
+                    .new_error = msg
                 }
             } catch {
                 .new_error = "无法读取 HLS 清单"
@@ -694,17 +718,17 @@ store DownloadsStore {
                     .new_error = "请先读取清单并选择视频轨道"
                     return
                 }
-                res_raw = dc_hls_confirm(.hls_request_id, .new_url, .new_filename, .hls_revision, .hls_selected)
+                res_raw = dc_hls_confirm(.hls_request_id, .new_url, .new_filename, .hls_revision, .hls_selected).await
             } else if .new_kind == "torrent" {
-                res_raw = dc_torrent_import(.new_request_id, "torrent", .new_torrent_path, "")
+                res_raw = dc_torrent_import(.new_request_id, "torrent", .new_torrent_path, "").await
             } else {
                 if .new_kind == "magnet" {
-                    res_raw = dc_torrent_import(.new_request_id, "magnet", .new_magnet, "")
+                    res_raw = dc_torrent_import(.new_request_id, "magnet", .new_magnet, "").await
                 } else {
                     if .new_checksum_algo == "" {
-                        res_raw = dc_submit(.new_request_id, .new_url, .new_filename)
+                        res_raw = dc_submit(.new_request_id, .new_url, .new_filename).await
                     } else {
-                        res_raw = dc_submit_checked(.new_request_id, .new_url, .new_filename, .new_checksum_algo, .new_checksum_value)
+                        res_raw = dc_submit_checked(.new_request_id, .new_url, .new_filename, .new_checksum_algo, .new_checksum_value).await
                     }
                 }
             }
@@ -712,12 +736,14 @@ store DownloadsStore {
             var err_txt str = "创建下载失败"
             var new_tid str = ""
             try {
-                let doc = to_obj(res_raw)
-                if doc.ok == true {
+                let doc = json.parse(res_raw)
+                let is_ok bool = doc.ok ?? false
+                if is_ok {
                     ok = true
                     try { new_tid = "" + doc.task.task_id } catch { }
                 } else {
-                    try { err_txt = "" + doc.message } catch { }
+                    let msg str = doc.message ?? ""
+                    if msg != "" { err_txt = msg }
                 }
             } catch { }
             if ok {
@@ -737,7 +763,7 @@ store DownloadsStore {
                     .selected_id = new_tid
                 }
                 let epoch int = .view_epoch
-                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit)
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await
                 .ApplySnapshot(raw, epoch, false)
             } else {
                 // Keep new_request_id so retrying the same creation intent is idempotent.
@@ -758,30 +784,35 @@ store DownloadsStore {
                     .OpenPick(tid)
                 } else {
                 if act == "open_dir" {
-                    let res_raw = dc_open_dir(tid)
+                    let res_raw = dc_open_dir(tid).await
                     try {
-                        let d = to_obj(res_raw)
-                        if d.ok == true {
-                            .action_notice = `已定位目录: ${d.path}`
+                        let d = json.parse(res_raw)
+                        let is_ok bool = d.ok ?? false
+                        if is_ok {
+                            let p str = d.path ?? ""
+                            .action_notice = `已定位目录: ${p}`
                         } else {
-                            .action_notice = `打开目录失败: ${d.message}`
+                            let msg str = d.message ?? ""
+                            .action_notice = `打开目录失败: ${msg}`
                         }
                     } catch { }
                 } else {
-                    let res_raw = dc_action(tid, act)
+                    let res_raw = dc_action(tid, act).await
                     var ok bool = false
                     try {
-                        let d = to_obj(res_raw)
-                        if d.ok == true {
+                        let d = json.parse(res_raw)
+                        let is_ok bool = d.ok ?? false
+                        if is_ok {
                             ok = true
                         } else {
-                            .action_notice = `操作失败: ${d.message}`
+                            let msg str = d.message ?? ""
+                            .action_notice = `操作失败: ${msg}`
                         }
                     } catch { }
                     if ok {
                         .action_notice = ""
                         let epoch int = .view_epoch
-                        let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit)
+                        let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await
                         .ApplySnapshot(raw, epoch, false)
                     }
                 }
@@ -807,8 +838,9 @@ store DownloadsStore {
             var list_ok bool = false
             var doc = json.parse("{}")
             try {
-                doc = to_obj(raw)
-                if doc.ok == true {
+                doc = json.parse(raw)
+                let is_doc_ok bool = doc.ok ?? false
+                if is_doc_ok {
                     doc_ok = true
                 }
             } catch { }
@@ -818,12 +850,14 @@ store DownloadsStore {
                 return
             }
             try {
-                if doc.sources_raw.ok == true {
+                let is_src_ok bool = doc.sources_raw.ok ?? false
+                if is_src_ok {
                     src_ok = true
                 }
             } catch { }
             try {
-                if doc.list_raw.ok == true {
+                let is_list_ok bool = doc.list_raw.ok ?? false
+                if is_list_ok {
                     list_ok = true
                 }
             } catch { }
@@ -1145,8 +1179,10 @@ store DownloadsStore {
                     .sel_seed_note = ""
                     if str_find(t.host_domain, "HLS · ") == 0 {
                         try {
-                            let hls_doc = to_obj(dc_hls_progress(t.task_id))
-                            if hls_doc.ok == true {
+                            let hls_doc_raw = dc_hls_progress(t.task_id).await
+                            let hls_doc = json.parse(hls_doc_raw)
+                            let is_hls_ok bool = hls_doc.ok ?? false
+                            if is_hls_ok {
                                 let progress = hls_doc.progress
                                 var label str = "" + progress.label
                                 if label == "Source quality" { label = "源清晰度" }

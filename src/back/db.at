@@ -243,8 +243,11 @@ pub fn dc_snapshot(source_app_id str, status_tab str, query str, cursor int, lim
     }
     let src_req = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"scope\":\"global\"}"
     let src_raw = svc_post("/api/sources", src_req)
-    if str_find(src_raw, "service_unreachable") >= 0 {
-        return src_raw
+    if str_find(src_raw, "\"ok\":true") < 0 {
+        if str_find(src_raw, "\"ok\":") >= 0 {
+            return src_raw
+        }
+        return err_json("permission_denied", "下载服务拒绝当前凭据或未授权")
     }
 
     var list_req str = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"scope\":\"global\",\"cursor\":" + ("" + cursor) + ",\"limit\":" + ("" + limit)
@@ -260,6 +263,12 @@ pub fn dc_snapshot(source_app_id str, status_tab str, query str, cursor int, lim
     }
     list_req = list_req + "}"
     let list_raw = svc_post("/api/list", list_req)
+    if str_find(list_raw, "\"ok\":true") < 0 {
+        if str_find(list_raw, "\"ok\":") >= 0 {
+            return list_raw
+        }
+        return err_json("permission_denied", "下载服务拒绝当前凭据或未授权")
+    }
     return "{\"ok\":true,\"sources_raw\":" + src_raw + ",\"list_raw\":" + list_raw + "}"
 }
 
@@ -608,5 +617,5 @@ pub fn dc_open_dir(task_id str) str {
     var exe str = "explorer.exe"
     var sel str = "/select," + target
     let pid = process.spawn([exe, sel])
-    return "{\"ok\":true,\"pid\":" + ("" + pid) + ",\"path\":\"" + json_esc(target) + "\"}"
+    return "{\"ok\":true,\"pid\":" + `${pid}` + ",\"path\":\"" + json_esc(target) + "\"}"
 }

@@ -26,6 +26,7 @@ python tests/test_service.py target/debug/downloads-service.exe
 python tests/test_bittorrent.py target/debug/downloads-service.exe
 python tests/test_bittorrent_desktop.py
 python tests/test_dual_track.py
+python tests/ace_acceptance.py -v
 ```
 
 ## Windows 下载中心的 HLS 点播

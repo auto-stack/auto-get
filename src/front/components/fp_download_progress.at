@@ -14,30 +14,30 @@ widget FpDownloadProgress(state: str, progress_pct: int, indeterminate: bool, by
                         if .state == "completed" {
                             span {
                                 style: "h-full rounded-full bg-emerald-500 transition-all"
-                                style_obj: { width: `${.progress_pct}%` }
+                                style_obj: `width: ${.progress_pct}%`
                             }
                         } else {
                             if .state == "paused" {
                                 span {
                                     style: "h-full rounded-full bg-amber-500 transition-all"
-                                    style_obj: { width: `${.progress_pct}%` }
+                                    style_obj: `width: ${.progress_pct}%`
                                 }
                             } else {
                                 if .state == "failed" {
                                     span {
                                         style: "h-full rounded-full bg-destructive transition-all"
-                                        style_obj: { width: `${.progress_pct}%` }
+                                        style_obj: `width: ${.progress_pct}%`
                                     }
                                 } else {
                                     if .state == "queued" {
                                         span {
                                             style: "h-full rounded-full bg-slate-400 transition-all"
-                                            style_obj: { width: `${.progress_pct}%` }
+                                            style_obj: `width: ${.progress_pct}%`
                                         }
                                     } else {
                                         span {
                                             style: "h-full rounded-full bg-primary transition-all"
-                                            style_obj: { width: `${.progress_pct}%` }
+                                            style_obj: `width: ${.progress_pct}%`
                                         }
                                     }
                                 }
