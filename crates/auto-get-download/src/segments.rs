@@ -94,6 +94,25 @@ pub fn segment_path(root: &Path, idx: usize) -> PathBuf {
 
 pub const ASSEMBLE_NAME: &str = "assemble.part";
 
+/// One planned byte range of a segmented transfer and its durable progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::len_without_is_empty)]
+pub struct SegmentRecord {
+    pub idx: usize,
+    pub gen: i64,
+    /// Inclusive byte offsets of the range within the remote resource.
+    pub start: u64,
+    pub end: u64,
+    /// Bytes flushed to disk and recorded here; the only bytes a resume trusts.
+    pub persisted: u64,
+}
+
+impl SegmentRecord {
+    pub fn len(&self) -> u64 {
+        self.end - self.start + 1
+    }
+}
+
 /// Durable state of one segmented transfer, as resumed from the store.
 #[derive(Debug, Clone)]
 pub struct SegmentSet {
@@ -101,7 +120,7 @@ pub struct SegmentSet {
     pub root: PathBuf,
     pub etag: String,
     pub total: u64,
-    pub segments: Vec<crate::store::SegmentRecord>,
+    pub segments: Vec<SegmentRecord>,
 }
 
 impl SegmentSet {
@@ -177,7 +196,10 @@ impl OriginBudget {
         }
     }
 
-    pub(crate) async fn acquire(&self, origin_key: &str) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
+    pub(crate) async fn acquire(
+        &self,
+        origin_key: &str,
+    ) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
         let origin = {
             let mut origins = self.origins.lock().expect("origin budget lock");
             Arc::clone(
@@ -226,8 +248,25 @@ pub async fn probe(
     budget: &OriginBudget,
     deadline: Instant,
 ) -> Probe {
+    match probe_response(client, source, if_range, task_permits, budget, deadline).await {
+        Ok(Some((identity, final_source))) if final_source.as_str() == source.as_str() => {
+            Probe::Range(identity)
+        }
+        Ok(_) => Probe::Plain,
+        Err(code) => Probe::Failed(code),
+    }
+}
+
+pub(crate) async fn probe_response(
+    client: &reqwest::Client,
+    source: &Source,
+    if_range: Option<&str>,
+    task_permits: &Arc<Semaphore>,
+    budget: &OriginBudget,
+    deadline: Instant,
+) -> Result<Option<(RangeIdentity, Source)>, &'static str> {
     let Ok(task_permit) = task_permits.clone().acquire_owned().await else {
-        return Probe::Failed("canceled");
+        return Err("canceled");
     };
     let (_global, _origin) = budget.acquire(source.origin_key().as_str()).await;
     drop(task_permit);
@@ -245,13 +284,12 @@ pub async fn probe(
     .await;
     let response = match response {
         Ok(Ok(response)) => response,
-        Ok(Err(_)) => return Probe::Failed("transport"),
-        Err(_) => return Probe::Failed("timeout"),
+        Ok(Err(error)) if error.is_timeout() => return Err("timeout"),
+        Ok(Err(_)) => return Err("transport"),
+        Err(_) => return Err("timeout"),
     };
-    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-        || response.url().as_str() != source.as_str()
-    {
-        return Probe::Plain;
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(None);
     }
     let Some((start, end, total)) = response
         .headers()
@@ -259,7 +297,7 @@ pub async fn probe(
         .and_then(|value| value.to_str().ok())
         .and_then(parse_content_range)
     else {
-        return Probe::Plain;
+        return Ok(None);
     };
     let etag = response
         .headers()
@@ -268,11 +306,17 @@ pub async fn probe(
         .map(str::trim)
         .filter(|tag| is_strong_etag(tag));
     match (start, end, etag) {
-        (0, 0, Some(etag)) if total > 0 => Probe::Range(RangeIdentity {
-            total,
-            etag: etag.to_owned(),
-        }),
-        _ => Probe::Plain,
+        (0, 0, Some(etag)) => {
+            let final_source = Source::parse(response.url().as_str()).map_err(|_| "transport")?;
+            Ok(Some((
+                RangeIdentity {
+                    total,
+                    etag: etag.to_owned(),
+                },
+                final_source,
+            )))
+        }
+        _ => Ok(None),
     }
 }
 
