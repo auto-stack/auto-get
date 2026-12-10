@@ -40,8 +40,11 @@ async fn serve(socket: TcpStream, body: Arc<Vec<u8>>, requests: Arc<Requests>) -
     if path == "/release" {
         return socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /asset\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
     }
-    if let Some((start, end)) = range.filter(|_| path == "/asset") {
+    if let Some((start, end)) = range.filter(|_| matches!(path.as_str(), "/asset" | "/flaky")) {
         let probe = (start, end) == (0, 0);
+        if path == "/flaky" && !probe {
+            return socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
         if !probe {
             requests.chunks.fetch_add(1, Ordering::Relaxed);
             let active = requests.active.fetch_add(1, Ordering::Relaxed) + 1;
@@ -197,6 +200,28 @@ async fn an_unverified_or_conflicting_download_is_never_published() {
         "destination_exists"
     );
     assert_eq!(std::fs::read(&destination).unwrap(), b"foreign file");
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn exhausted_range_retries_fall_back_to_the_verified_full_file() {
+    let body = Arc::new(vec![7; 16 * 1024 * 1024]);
+    let (base, _, server) = fixture(body.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let source = Source::parse(&format!("{base}/flaky")).unwrap();
+    let destination = directory.path().join("release.zip");
+    let checksum = checksum(&body);
+    let request = DownloadRequest {
+        source: &source,
+        destination: &destination,
+        bytes: body.len() as u64,
+        checksum: &checksum,
+    };
+    let client = client().build().unwrap();
+    let actual = download_file(&client, request, |_| {}).await.unwrap();
+    assert_eq!(actual, DownloadMode::Single);
+    assert_eq!(std::fs::read(destination).unwrap(), *body);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     server.abort();
 }

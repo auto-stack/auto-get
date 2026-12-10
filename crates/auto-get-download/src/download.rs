@@ -158,7 +158,18 @@ pub async fn download_file(
                 SegmentedOutcome::Assembled { stage } => {
                     partitioned = Some((stage, DownloadMode::Parallel { parts }));
                 }
-                SegmentedOutcome::Fallback { .. } => std::fs::remove_dir_all(&set.root)?,
+                SegmentedOutcome::Fallback { .. }
+                | SegmentedOutcome::Failed {
+                    code: "transport" | "timeout",
+                    resumable: true,
+                    ..
+                } if Instant::now() < deadline => std::fs::remove_dir_all(&set.root)?,
+                SegmentedOutcome::Fallback { reason } => {
+                    return Err(TransferError::new(
+                        "timeout",
+                        format!("could not restart the download ({reason})"),
+                    ));
+                }
                 SegmentedOutcome::Failed { code, message, .. } => {
                     return Err(TransferError::new(code, message))
                 }

@@ -603,12 +603,14 @@ async fn transfer_segment(
         }
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
             let _ = checkpoint(&mut file, persisted);
-            tokio::select! {
-                _ = tokio::time::sleep(backoff) => {}
-                _ = shared.control.wait_paused_or_canceled() => {}
-                _ = shared.abort.wait_paused_or_canceled() => {}
+            if attempts_left > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = shared.control.wait_paused_or_canceled() => {}
+                    _ = shared.abort.wait_paused_or_canceled() => {}
+                }
+                backoff = (backoff * 3).min(Duration::from_secs(5));
             }
-            backoff = (backoff * 3).min(Duration::from_secs(5));
             continue;
         }
 
