@@ -17,6 +17,7 @@ struct Requests {
     chunks: AtomicUsize,
     active: AtomicUsize,
     peak: AtomicUsize,
+    proxy_requests: AtomicUsize,
 }
 
 async fn serve(socket: TcpStream, body: Arc<Vec<u8>>, requests: Arc<Requests>) -> io::Result<()> {
@@ -24,6 +25,9 @@ async fn serve(socket: TcpStream, body: Arc<Vec<u8>>, requests: Arc<Requests>) -
     let mut request = String::new();
     socket.read_line(&mut request).await?;
     let path = request.split_whitespace().nth(1).unwrap_or("").to_owned();
+    if path.starts_with("http://") {
+        requests.proxy_requests.fetch_add(1, Ordering::Relaxed);
+    }
     let mut range = None;
     loop {
         let mut header = String::new();
@@ -224,4 +228,48 @@ async fn exhausted_range_retries_fall_back_to_the_verified_full_file() {
     assert_eq!(std::fs::read(destination).unwrap(), *body);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn embedded_transfer_preserves_the_callers_proxy_and_bypass() {
+    let (proxy_url, observed, proxy) = fixture(Arc::new(SMALL.to_vec())).await;
+    let (direct_url, _, direct) = fixture(Arc::new(b"direct origin".to_vec())).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .proxy(
+            reqwest::Proxy::all(&proxy_url)
+                .unwrap()
+                .no_proxy(reqwest::NoProxy::from_string("127.0.0.1")),
+        )
+        .build()
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for (url, body, name) in [
+        (
+            "http://example.invalid/artifact".to_owned(),
+            SMALL,
+            "proxied",
+        ),
+        (
+            format!("{direct_url}/artifact"),
+            b"direct origin".as_slice(),
+            "direct",
+        ),
+    ] {
+        let source = Source::parse(&url).unwrap();
+        let destination = directory.path().join(name);
+        let checksum = checksum(body);
+        let request = DownloadRequest {
+            source: &source,
+            destination: &destination,
+            bytes: body.len() as u64,
+            checksum: &checksum,
+        };
+        let mode = download_file(&client, request, |_| {}).await.unwrap();
+        assert_eq!(mode, DownloadMode::Single);
+        assert_eq!(std::fs::read(destination).unwrap(), body);
+    }
+    assert_eq!(observed.proxy_requests.load(Ordering::Relaxed), 1);
+    proxy.abort();
+    direct.abort();
 }
