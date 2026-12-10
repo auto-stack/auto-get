@@ -393,7 +393,7 @@ store DownloadsStore {
             .loading = true
             var healthy bool = false
             try {
-                let h_doc_raw = dc_health().await
+                let h_doc_raw = dc_health().wait
                 let h_doc = json.parse(h_doc_raw)
                 let h_status str = h_doc.status ?? ""
                 let h_iface str = h_doc.interface ?? ""
@@ -410,7 +410,7 @@ store DownloadsStore {
                 .error_msg = ""
                 let epoch int = .view_epoch
                 var raw str = ""
-                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait } catch { raw = "" }
                 .ApplySnapshot(raw, epoch, false)
             }
         }
@@ -420,7 +420,7 @@ store DownloadsStore {
                 .tick_count = .tick_count + 1
                 let epoch int = .view_epoch
                 var raw str = ""
-                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait } catch { raw = "" }
                 .ApplySnapshot(raw, epoch, false)
             }
         }
@@ -430,7 +430,7 @@ store DownloadsStore {
             .error_msg = ""
             var healthy bool = false
             try {
-                let h_doc_raw = dc_health().await
+                let h_doc_raw = dc_health().wait
                 let h_doc = json.parse(h_doc_raw)
                 let h_status str = h_doc.status ?? ""
                 let h_iface str = h_doc.interface ?? ""
@@ -446,7 +446,7 @@ store DownloadsStore {
                 .connected = true
                 let epoch int = .view_epoch
                 var raw str = ""
-                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
+                try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait } catch { raw = "" }
                 .ApplySnapshot(raw, epoch, false)
             }
         }
@@ -459,7 +459,7 @@ store DownloadsStore {
             .loading = true
             let epoch int = .view_epoch
             var raw str = ""
-            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait } catch { raw = "" }
             .ApplySnapshot(raw, epoch, false)
         }
 
@@ -471,7 +471,7 @@ store DownloadsStore {
             .loading = true
             let epoch int = .view_epoch
             var raw str = ""
-            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait } catch { raw = "" }
             .ApplySnapshot(raw, epoch, false)
         }
 
@@ -482,14 +482,14 @@ store DownloadsStore {
             .view_epoch = .view_epoch + 1
             let epoch int = .view_epoch
             var raw str = ""
-            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await } catch { raw = "" }
+            try { raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait } catch { raw = "" }
             .ApplySnapshot(raw, epoch, false)
         }
 
         .LoadMore -> {
             if .next_cursor > 0 {
                 let epoch int = .view_epoch
-                let raw = dc_snapshot(.active_app, .status_tab, .search_query, .next_cursor, .limit).await
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, .next_cursor, .limit).wait
                 .ApplySnapshot(raw, epoch, true)
             }
         }
@@ -502,7 +502,7 @@ store DownloadsStore {
         .OpenNewDialog -> {
             .hls_available = false
             try {
-                let health_raw = dc_health().await
+                let health_raw = dc_health().wait
                 let health = json.parse(health_raw)
                 .hls_available = health.capabilities.hls.protocol == "autoget.hls/1"
             } catch { }
@@ -598,7 +598,7 @@ store DownloadsStore {
             if .pick_task_id == "" {
                 return
             }
-            let res_raw = dc_torrent_select(.pick_task_id, .pick_selected_csv).await
+            let res_raw = dc_torrent_select(.pick_task_id, .pick_selected_csv).wait
             var ok bool = false
             var err_txt str = "提交文件选择失败"
             try {
@@ -617,7 +617,7 @@ store DownloadsStore {
                 .pick_selected_csv = ""
                 .pick_error = ""
                 let epoch int = .view_epoch
-                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait
                 .ApplySnapshot(raw, epoch, false)
             } else {
                 .pick_error = err_txt
@@ -630,7 +630,7 @@ store DownloadsStore {
             .pick_error = ""
             .pick_files = []
             .pick_selected_csv = ""
-            let res_raw = dc_torrent_manifest(task_id).await
+            let res_raw = dc_torrent_manifest(task_id).wait
             var ok bool = false
             try {
                 let d = json.parse(res_raw)
@@ -680,7 +680,7 @@ store DownloadsStore {
             .hls_selected = 0
             .new_error = ""
             try {
-                let doc_raw = dc_hls_preview(.new_url).await
+                let doc_raw = dc_hls_preview(.new_url).wait
                 let doc = json.parse(doc_raw)
                 let is_ok bool = doc.ok ?? false
                 if is_ok {
@@ -718,17 +718,17 @@ store DownloadsStore {
                     .new_error = "请先读取清单并选择视频轨道"
                     return
                 }
-                res_raw = dc_hls_confirm(.hls_request_id, .new_url, .new_filename, .hls_revision, .hls_selected).await
+                res_raw = dc_hls_confirm(.hls_request_id, .new_url, .new_filename, .hls_revision, .hls_selected).wait
             } else if .new_kind == "torrent" {
-                res_raw = dc_torrent_import(.new_request_id, "torrent", .new_torrent_path, "").await
+                res_raw = dc_torrent_import(.new_request_id, "torrent", .new_torrent_path, "").wait
             } else {
                 if .new_kind == "magnet" {
-                    res_raw = dc_torrent_import(.new_request_id, "magnet", .new_magnet, "").await
+                    res_raw = dc_torrent_import(.new_request_id, "magnet", .new_magnet, "").wait
                 } else {
                     if .new_checksum_algo == "" {
-                        res_raw = dc_submit(.new_request_id, .new_url, .new_filename).await
+                        res_raw = dc_submit(.new_request_id, .new_url, .new_filename).wait
                     } else {
-                        res_raw = dc_submit_checked(.new_request_id, .new_url, .new_filename, .new_checksum_algo, .new_checksum_value).await
+                        res_raw = dc_submit_checked(.new_request_id, .new_url, .new_filename, .new_checksum_algo, .new_checksum_value).wait
                     }
                 }
             }
@@ -763,7 +763,7 @@ store DownloadsStore {
                     .selected_id = new_tid
                 }
                 let epoch int = .view_epoch
-                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await
+                let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait
                 .ApplySnapshot(raw, epoch, false)
             } else {
                 // Keep new_request_id so retrying the same creation intent is idempotent.
@@ -784,7 +784,7 @@ store DownloadsStore {
                     .OpenPick(tid)
                 } else {
                 if act == "open_dir" {
-                    let res_raw = dc_open_dir(tid).await
+                    let res_raw = dc_open_dir(tid).wait
                     try {
                         let d = json.parse(res_raw)
                         let is_ok bool = d.ok ?? false
@@ -797,7 +797,7 @@ store DownloadsStore {
                         }
                     } catch { }
                 } else {
-                    let res_raw = dc_action(tid, act).await
+                    let res_raw = dc_action(tid, act).wait
                     var ok bool = false
                     try {
                         let d = json.parse(res_raw)
@@ -812,7 +812,7 @@ store DownloadsStore {
                     if ok {
                         .action_notice = ""
                         let epoch int = .view_epoch
-                        let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).await
+                        let raw = dc_snapshot(.active_app, .status_tab, .search_query, 0, .limit).wait
                         .ApplySnapshot(raw, epoch, false)
                     }
                 }
@@ -1179,7 +1179,7 @@ store DownloadsStore {
                     .sel_seed_note = ""
                     if str_find(t.host_domain, "HLS · ") == 0 {
                         try {
-                            let hls_doc_raw = dc_hls_progress(t.task_id).await
+                            let hls_doc_raw = dc_hls_progress(t.task_id).wait
                             let hls_doc = json.parse(hls_doc_raw)
                             let is_hls_ok bool = hls_doc.ok ?? false
                             if is_hls_ok {
