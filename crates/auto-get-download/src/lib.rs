@@ -7,4 +7,4 @@ pub mod segments;
 mod source;
 
 pub use download::{download_file, DownloadEvent, DownloadMode, DownloadRequest, TransferError};
-pub use source::Source;
+pub use source::{is_windows_device_name, Source};

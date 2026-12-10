@@ -196,7 +196,8 @@ impl OriginBudget {
         }
     }
 
-    pub(crate) async fn acquire(
+    /// Hold both request permits while opening or reading an HTTP response.
+    pub async fn acquire(
         &self,
         origin_key: &str,
     ) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {

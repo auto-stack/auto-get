@@ -15,6 +15,7 @@ pub mod store;
 pub mod torrent;
 
 use a2r_std::http::{transfer_download, transfer_wait_typed, TransferOutcome};
+pub(crate) use auto_get_download::is_windows_device_name;
 pub use auto_get_download::{engine, publish, segments, Source};
 use std::{fmt, fs, io, path::Path};
 
@@ -68,7 +69,7 @@ pub fn download(source: &Source, destination: &Path) -> Result<u64, DownloadErro
     let staging_path = payload.to_str().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "staging path must be Unicode")
     })?;
-    let transfer = transfer_download(source.0.as_str(), staging_path, "{}");
+    let transfer = transfer_download(source.as_str(), staging_path, "{}");
     let receipt = transfer_wait_typed(&transfer);
 
     if let Some(status) = receipt.status.filter(|&status| status != 200) {

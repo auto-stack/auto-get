@@ -50,7 +50,7 @@ impl Source {
     }
 }
 
-fn is_windows_device_name(name: &str) -> bool {
+pub fn is_windows_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
