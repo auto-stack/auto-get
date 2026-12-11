@@ -315,6 +315,7 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
     let op = match path {
         "/api/submit" => "submit",
         "/api/get" => "get",
+        "/api/reveal" => "reveal",
         "/api/list" => "list",
         "/api/sources" => "sources",
         "/api/pause" => "pause",
@@ -340,7 +341,7 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
     // selection are task writes (`submit`), and a manifest read is `get`.
     let auth_op = match op {
         "torrents_import" | "torrents_select" | "hls_preview" | "hls_confirm" => "submit",
-        "torrents_get" | "hls_get" | "hls_reveal" => "get",
+        "torrents_get" | "hls_get" | "hls_reveal" | "reveal" => "get",
         other => other,
     };
     let caller = match op {
@@ -373,11 +374,16 @@ async fn dispatch(path: &str, env: Envelope, service: &Arc<DownloadService>) -> 
                 Err(error) => map_error(error),
             }
         }
-        "hls_reveal" => {
+        "hls_reveal" | "reveal" => {
             let Some(task_id) = env.task_id else {
                 return (400, json!({"error": "invalid_request", "message": "task_id is required"}));
             };
-            match service.reveal_hls(&caller, &task_id).await {
+            let result = if op == "hls_reveal" {
+                service.reveal_hls(&caller, &task_id).await
+            } else {
+                service.reveal_download(&caller, &task_id, false).await
+            };
+            match result {
                 Ok(path) => (200, json!({"ok": true, "path": path})),
                 Err(error) => map_error(error),
             }
@@ -674,7 +680,7 @@ fn map_error(error: ServiceError) -> (u16, Value) {
             let status = match code {
                 "hls_source_changed" | "hls_engine_unavailable" => 409,
                 "hls_network_policy" => 403,
-                "hls_storage" | "hls_staging_io" | "hls_reveal" => 500,
+                "hls_storage" | "hls_staging_io" | "hls_reveal" | "reveal" => 500,
                 _ => 400,
             };
             (status, json!({"error": code, "message": message}))

@@ -351,17 +351,36 @@ impl DownloadService {
         caller: &AuthorizedCaller,
         task_id: &str,
     ) -> Result<String, ServiceError> {
+        self.reveal_download(caller, task_id, true).await
+    }
+
+    pub(crate) async fn reveal_download(
+        &self,
+        caller: &AuthorizedCaller,
+        task_id: &str,
+        hls_only: bool,
+    ) -> Result<String, ServiceError> {
         let task = self.get(caller, task_id)?;
-        if task.source_type != "hls" {
+        let is_hls = task.source_type == "hls";
+        if hls_only && !is_hls {
             return Err(ServiceError::NotFound);
         }
         if task.state != TaskState::Completed {
             return Err(ServiceError::Conflict(
-                "The MP4 has not been published".into(),
+                if is_hls {
+                    "The MP4 has not been published"
+                } else {
+                    "The download has not been published"
+                }
+                .into(),
             ));
         }
         let path = task.managed_target.clone();
-        let error = Error("hls_reveal", "Could not select the MP4 in Explorer");
+        let error = if is_hls {
+            Error("hls_reveal", "Could not select the MP4 in Explorer")
+        } else {
+            Error("reveal", "Could not select the download in Explorer")
+        };
         tokio::task::spawn_blocking(move || reveal_in_explorer(Path::new(&path)))
             .await
             .map_err(|_| error.clone())?
@@ -731,7 +750,7 @@ fn reveal_in_explorer(path: &Path) -> io::Result<()> {
     };
     use windows_sys::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
 
-    safe_staging(path, false).map_err(|_| io::Error::other("unsafe MP4 path"))?;
+    safe_staging(path, false).map_err(|_| io::Error::other("unsafe download path"))?;
     if !path.is_file() {
         return Err(io::ErrorKind::NotFound.into());
     }

@@ -25,7 +25,7 @@ fn unreachable_mark() str {
 
 // A usable address is an explicit loopback origin: http://127.0.0.1:<port>.
 fn svc_base_invalid(u str) bool {
-    let prefix = "http://127.0.0.1:"
+    let prefix str = "http://127.0.0.1:"
     let n int = u.len()
     let p int = prefix.len()
     if n <= p {
@@ -250,7 +250,7 @@ pub fn dc_snapshot(source_app_id str, status_tab str, query str, cursor int, lim
         return err_json("permission_denied", "下载服务拒绝当前凭据或未授权")
     }
 
-    var list_req str = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"scope\":\"global\",\"cursor\":" + ("" + cursor) + ",\"limit\":" + ("" + limit)
+    var list_req str = "{\"interface_version\":\"downloads.fpack/1\",\"cred\":\"" + json_esc(cred) + "\",\"scope\":\"global\",\"cursor\":" + cursor.to_string() + ",\"limit\":" + limit.to_string()
     if source_app_id != "" && source_app_id != "all" {
         list_req = list_req + ",\"source_app_id\":\"" + json_esc(source_app_id) + "\""
     }
@@ -375,7 +375,7 @@ pub fn dc_hls_confirm(request_id str, url str, filename str, revision str, selec
         return err_json("invalid_request", "请输入 MP4 文件名")
     }
     let target = join_path(target_dir(), name)
-    let fields = ",\"request_id\":\"" + json_esc(request_id) + "\",\"url\":\"" + json_esc(url) + "\",\"target\":\"" + json_esc(target) + "\",\"revision\":\"" + json_esc(revision) + "\",\"selection\":" + ("" + selection)
+    let fields = ",\"request_id\":\"" + json_esc(request_id) + "\",\"url\":\"" + json_esc(url) + "\",\"target\":\"" + json_esc(target) + "\",\"revision\":\"" + json_esc(revision) + "\",\"selection\":" + selection.to_string()
     return dc_hls_post("/api/hls/confirm", fields)
 }
 
@@ -453,10 +453,10 @@ pub fn dc_torrent_import(request_id str, kind str, payload str, target_dir str) 
     }
     // The proxy is the managed party that reads the user-picked file: the
     // service never opens an arbitrary path the UI names.
-    if !fs.exists(payload) {
+    if !File.exists(payload) {
         return err_json("invalid_request", "找不到所选的种子文件")
     }
-    let bytes = file.read_bytes(payload)
+    let bytes = File.read_bytes(payload)
     if bytes.len() == 0 {
         return err_json("invalid_request", "种子文件为空或无法读取")
     }
@@ -558,8 +558,8 @@ fn target_dir_default() str {
 
 // Standard base64 (RFC 4648, padded). The Auto stdlib has no encoder, and the
 // service's import contract is base64 bytes, so the loop lives here.
-fn base64_encode(bytes []i64) str {
-    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+fn base64_encode(bytes []int) str {
+    let table str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     var out str = ""
     var i int = 0
     let n int = bytes.len()
@@ -614,8 +614,5 @@ pub fn dc_open_dir(task_id str) str {
     if extract_json_str(raw, "source_type") == "hls" {
         return svc_post("/api/hls/reveal", body)
     }
-    var exe str = "explorer.exe"
-    var sel str = "/select," + target
-    let pid = process.spawn([exe, sel])
-    return "{\"ok\":true,\"pid\":" + `${pid}` + ",\"path\":\"" + json_esc(target) + "\"}"
+    return svc_post("/api/reveal", body)
 }

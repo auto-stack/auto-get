@@ -4,7 +4,7 @@
 Consumes ONLY prebuilt artifacts; never invokes Cargo, `auto build` or Vite.
 
   DOWNLOADS_SERVICE_BIN  built downloads-service.exe (default target/debug)
-  AUTO_BIN               auto.exe; starts the proxy as a standalone VM HTTP server,
+  AUTO_BIN               auto.exe; starts the proxy as a checked Rust HTTP service,
                          the only isolated-process proxy entry that runs today
   gen/front/vue/src/lib/api.ts  pre-generated API client glue (C-04 packs it)
 
@@ -209,7 +209,7 @@ class HostingCase(unittest.TestCase):
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL))
         return wait_health(port)
 
-    def start_vm_proxy(self, **env_overrides):
+    def start_checked_proxy(self, **env_overrides):
         port = pick_free_port()
         env = scrub_env()
         env.update({"AUTO_HTTP_PORT": str(port), "DOWNLOADS_OPEN_DIR_DRYRUN": "1"})
@@ -218,10 +218,12 @@ class HostingCase(unittest.TestCase):
                 env.pop(key, None)
             else:
                 env[key] = value
-        self.track(subprocess.Popen([str(AUTO_BIN), "service", "--server", "vm", "-B", str(port)],
-                                    cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        deadline = time.monotonic() + 6.0
+        proc = self.track(subprocess.Popen([str(AUTO_BIN), "service", "--server", "rust", "-B", str(port)],
+                                           cwd=str(ROOT), env=env))
+        deadline = time.monotonic() + 600.0
         while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                self.fail(f"Checked Rust proxy exited before readiness ({proc.returncode})")
             try:
                 status, _ = http_json(port, "GET", "/api/dc/health", timeout=1)
                 if status < 500:
@@ -229,7 +231,7 @@ class HostingCase(unittest.TestCase):
             except Exception:  # noqa: BLE001
                 pass
             time.sleep(0.03)
-        self.fail("VM proxy did not start")
+        self.fail("Checked Rust proxy did not start")
 
     def recorder(self, port=0):
         srv = ThreadingHTTPServer(("127.0.0.1", port), RecordingHandler)
@@ -352,13 +354,13 @@ class HostingCase(unittest.TestCase):
         self.stop_all()
         self.assertTrue(wait_port_closed(port))
 
-    # ---- C-02 (proxy entry that runs today: standalone VM HTTP server) ----
+    # ---- C-02 (standalone checked Rust proxy) ----
 
     def test_c02_proxy_managed_address_hits_same_service_with_scope_and_open_dir(self):
         port = pick_free_port()
         data_dir = self.root / "data"
         self.start_hosted(port, data_dir, self.policy)
-        proxy = self.start_vm_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{port}", DOWNLOADS_SERVICE_URL=None,
+        proxy = self.start_checked_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{port}", DOWNLOADS_SERVICE_URL=None,
                                     DOWNLOADS_FP_CRED=CRED_CENTER, DOWNLOADS_TARGET_DIR=str(self.dc_dir))
         status, raw = http_json(proxy, "GET", "/api/dc/health")
         self.assertEqual((status, unwrap(raw)), (200, HEALTH))
@@ -398,7 +400,7 @@ class HostingCase(unittest.TestCase):
     def test_c02_proxy_wrong_endpoint_or_address_sends_no_credential(self):
         foreign = self.recorder()
         foreign_port = foreign.server_port
-        proxy = self.start_vm_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{foreign_port}", DOWNLOADS_SERVICE_URL=None,
+        proxy = self.start_checked_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{foreign_port}", DOWNLOADS_SERVICE_URL=None,
                                     DOWNLOADS_FP_CRED=CRED_CENTER, DOWNLOADS_TARGET_DIR=str(self.dc_dir))
         for path, body in (("/api/dc/snapshot", {"source_app_id": "all", "status_tab": "all", "query": "", "cursor": 0, "limit": 50}),
                            ("/api/dc/submit", {"request_id": "c02-x", "url": "http://127.0.0.1:1/x.bin", "filename": "x.bin"}),
@@ -413,10 +415,10 @@ class HostingCase(unittest.TestCase):
         self.assertFalse(any(CRED_CENTER in body for _, _, body in foreign.requests))
         self.assertEqual(list(self.dc_dir.iterdir()), [])
 
-        proxy = self.start_vm_proxy(AUTO_GET_DAEMON="ftp://127.0.0.1:17854", DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=CRED_CENTER)
+        proxy = self.start_checked_proxy(AUTO_GET_DAEMON="ftp://127.0.0.1:17854", DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=CRED_CENTER)
         status, raw = http_json(proxy, "POST", "/api/dc/snapshot", {"source_app_id": "all", "status_tab": "all", "query": "", "cursor": 0, "limit": 50})
         self.assertEqual(unwrap(raw).get("error"), "service_address_invalid")
-        proxy = self.start_vm_proxy(AUTO_GET_DAEMON="http://10.0.0.1:17854", DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=CRED_CENTER)
+        proxy = self.start_checked_proxy(AUTO_GET_DAEMON="http://10.0.0.1:17854", DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=CRED_CENTER)
         status, raw = http_json(proxy, "GET", "/api/dc/health")
         self.assertEqual(unwrap(raw).get("error"), "service_address_invalid")
 
@@ -426,7 +428,7 @@ class HostingCase(unittest.TestCase):
             sentinel_port = LEGACY_FALLBACK_PORT
         except OSError:
             sentinel, sentinel_port = None, None
-        proxy = self.start_vm_proxy(AUTO_GET_DAEMON=None, DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=CRED_CENTER)
+        proxy = self.start_checked_proxy(AUTO_GET_DAEMON=None, DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=CRED_CENTER)
         for method, path, body in (("GET", "/api/dc/health", None), ("POST", "/api/dc/snapshot", {"source_app_id": "all", "status_tab": "all", "query": "", "cursor": 0, "limit": 50})):
             status, raw = http_json(proxy, method, path, body)
             self.assertEqual(unwrap(raw).get("error"), "service_unconfigured", (path, raw))
@@ -436,7 +438,7 @@ class HostingCase(unittest.TestCase):
 
         port = pick_free_port()
         self.start_hosted(port, self.root / "data", self.policy)
-        proxy = self.start_vm_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{port}", DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=None)
+        proxy = self.start_checked_proxy(AUTO_GET_DAEMON=f"http://127.0.0.1:{port}", DOWNLOADS_SERVICE_URL=None, DOWNLOADS_FP_CRED=None)
         status, raw = http_json(proxy, "GET", "/api/dc/health")
         self.assertEqual(unwrap(raw), HEALTH, "health needs no credential")
         for path, body in (("/api/dc/snapshot", {"source_app_id": "all", "status_tab": "all", "query": "", "cursor": 0, "limit": 50}),
