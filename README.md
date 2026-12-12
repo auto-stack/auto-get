@@ -1,6 +1,6 @@
 # AutoGet
 
-AutoGet（`auto-get`）是 [AutoOS](../auto-os/README.md) 的下载产品，提供 HTTP(S) CLI 和可复用的 `download_core` 库。系统服务、桌面「下载」和 FeaturePack 见[产品路线](docs/roadmap.md)。
+AutoGet（`auto-get`）是 [AutoOS](../auto-os/README.md) 的下载产品，提供 HTTP(S) CLI、`download_core` 和独立的 [`auto-get-download` 嵌入式下载库](docs/specs/http-cli.md#嵌入式制品下载auto-get-download)。系统服务、桌面「下载」和 FeaturePack 见[产品路线](docs/roadmap.md)。
 
 ```powershell
 .\target\debug\auto-get.exe https://www.rfc-editor.org/rfc/rfc1149.txt

@@ -61,6 +61,12 @@ Usage: auto-get [URL ...] [-i FILE] [-O FILE]
 - `download(source: &Source, destination: &Path) -> Result<u64, DownloadError>`：执行 §4–§5 的前置检查、暂存、流式传输、完整性校验与不覆盖发布，成功返回写入字节数。
 - `DownloadError`：`File(io::Error)`、`UnexpectedStatus(u16)`、`PartialResponse`、`Transfer(&'static str)`。
 
+### 嵌入式制品下载（`auto-get-download`）
+
+`download_file` 接受异步 HTTP client、来源、目标、预期字节数与摘要，并通过回调报告实际暂存字节和校验阶段。HTTP client 的代理、TLS 和允许的跳转由调用方设置。下载库无后台服务和 SQLite 依赖。
+
+达到 16 MiB 的资源在返回合法的 Range 和强 ETag 时使用最多四个并发分块，分块匹配已批准跳转后的资源身份。缺少可用 Range、分块身份变化或分块传输耗尽网络重试时，在剩余时限内使用原 URL 回退到单连接。两条路径均校验完整长度与摘要后再不覆盖发布，失败时回收本次调用的暂存文件。返回值报告实际完成模式。
+
 ## 8. 边界与后续里程碑
 
-多任务后台队列、并行分片、断点续传、桌面「下载」界面、FeaturePack 与其他协议（BitTorrent、HLS/DASH）不在本规范范围内，分别按[产品路线](../roadmap.md)与[下载产品架构](../design/auto-get-download-architecture.md)独立立项演进。
+多任务后台队列、跨进程恢复、桌面「下载」界面、FeaturePack 与其他协议（BitTorrent、HLS/DASH）见[产品路线](../roadmap.md)与[下载产品架构](../design/auto-get-download-architecture.md)。

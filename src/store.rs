@@ -130,24 +130,7 @@ pub struct TaskRecord {
     pub publish_intent: Option<PublishIntent>,
 }
 
-/// One planned byte range of a segmented transfer and its durable progress.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::len_without_is_empty)]
-pub struct SegmentRecord {
-    pub idx: usize,
-    pub gen: i64,
-    /// Inclusive byte offsets of the range within the remote resource.
-    pub start: u64,
-    pub end: u64,
-    /// Bytes flushed to disk and recorded here; the only bytes a resume trusts.
-    pub persisted: u64,
-}
-
-impl SegmentRecord {
-    pub fn len(&self) -> u64 {
-        self.end - self.start + 1
-    }
-}
+pub use crate::segments::SegmentRecord;
 
 /// Column list shared by every task read; keep `row_to_task` in the same order.
 const TASK_COLUMNS: &str = "seq, task_id, owner_principal, source_app_id, request_id, request_fingerprint,

@@ -17,9 +17,9 @@ path = "src/bin/downloads_service.rs"
 
 [dependencies]
 a2r-std = { path = "../auto-lang/crates/a2r-std" }
+auto-get-download = { version = "=0.1.0", path = "crates/auto-get-download" }
 futures = "0.3"
 getrandom = "0.2"
-percent-encoding = "2"
 reqwest = { version = "0.12", features = ["stream", "json"] }
 rusqlite = { version = "0.30", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +33,7 @@ url = "2"
 
 [workspace]
 resolver = "2"
+members = ["crates/auto-get-download"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }

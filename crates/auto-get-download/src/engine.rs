@@ -126,11 +126,64 @@ pub async fn run_resumable_download<F>(
     destination: &Path,
     resume: ResumeInput<'_>,
     control: Arc<TransferControl>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> EngineOutcome
 where
     F: FnMut(u64, Option<u64>),
 {
+    run_download(
+        client,
+        source,
+        destination,
+        resume,
+        control,
+        None,
+        Instant::now() + DEFAULT_TOTAL_TIMEOUT,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn download_exact_to_stage(
+    client: &reqwest::Client,
+    source: &Source,
+    destination: &Path,
+    bytes: u64,
+    deadline: Instant,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> EngineOutcome {
+    let fresh = ResumeInput {
+        existing_part: None,
+        expected_offset: 0,
+        expected_total: None,
+        expected_etag: None,
+        expected_checksum: None,
+        publish_recorder: None,
+    };
+    run_download(
+        client,
+        source,
+        destination,
+        fresh,
+        Arc::new(TransferControl::new()),
+        Some(bytes),
+        deadline,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_download(
+    client: &reqwest::Client,
+    source: &Source,
+    destination: &Path,
+    resume: ResumeInput<'_>,
+    control: Arc<TransferControl>,
+    exact_bytes: Option<u64>,
+    deadline: Instant,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> EngineOutcome {
     match fs::symlink_metadata(destination) {
         Ok(_) => {
             return EngineOutcome::Failed {
@@ -203,8 +256,6 @@ where
     }
 
     let part_path = part_path.expect("part_path initialized");
-    let deadline = Instant::now() + DEFAULT_TOTAL_TIMEOUT;
-
     let mut request = client
         .get(source.as_str())
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
@@ -351,7 +402,18 @@ where
             }
         }
         bytes_written = 0;
-        total_bytes = response.content_length();
+        let declared_bytes = response.content_length();
+        if let Some(expected) = exact_bytes {
+            if declared_bytes.is_some_and(|declared| declared != expected) {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return EngineOutcome::Failed {
+                    code: "length_mismatch",
+                    message: "response length does not match the expected length".to_owned(),
+                };
+            }
+        }
+        total_bytes = exact_bytes.or(declared_bytes);
         active_etag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -465,13 +527,21 @@ where
             };
 
             let next_bytes = match bytes_written.checked_add(chunk.len() as u64) {
-                Some(v) if v <= DEFAULT_MAX_BYTES => v,
+                Some(v) if v <= exact_bytes.unwrap_or(DEFAULT_MAX_BYTES) => v,
                 _ => {
                     drop(out_file);
                     let _ = fs::remove_file(&part_path);
                     return EngineOutcome::Failed {
-                        code: "budget",
-                        message: "download exceeded 1 GiB limit".to_owned(),
+                        code: if exact_bytes.is_some() {
+                            "length_mismatch"
+                        } else {
+                            "budget"
+                        },
+                        message: if exact_bytes.is_some() {
+                            "download exceeded the expected length".to_owned()
+                        } else {
+                            "download exceeded 1 GiB limit".to_owned()
+                        },
                     };
                 }
             };
@@ -510,6 +580,21 @@ where
     if control.is_canceled() {
         let _ = fs::remove_file(&part_path);
         return EngineOutcome::Canceled;
+    }
+
+    if exact_bytes.is_some() {
+        // The embedded caller owns this private staging directory and verifies the
+        // completed file before making it visible at its external destination.
+        return match fs::rename(&part_path, destination) {
+            Ok(()) => EngineOutcome::Completed {
+                bytes_written,
+                total_bytes,
+            },
+            Err(error) => EngineOutcome::Failed {
+                code: "file",
+                message: error.to_string(),
+            },
+        };
     }
 
     let recorder = resume.publish_recorder;
